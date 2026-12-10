@@ -153,6 +153,14 @@ pub fn models_catalog(profiles: Vec<(Kind, crate::accounts::Profile)>) -> Result
     ]}))
 }
 
+/// A saved model needs a live account catalog before an inherited session starts.
+pub fn launch_needs_model_catalog(input: &Value, settings: &Settings) -> bool {
+    input.get("model").is_some()
+        || input.get("modelSettings").is_some()
+        || input.get("effort").is_some()
+        || settings.model.is_some()
+}
+
 /// Account choice is supplied by the caller; transports and credentials are never
 /// inherited from a Mono or an Operator grant into its child.
 pub fn launch_settings(
@@ -184,7 +192,12 @@ pub fn launch_settings(
     if input.get("model").is_some()
         && !models
             .iter()
-            .any(|m| Some(m.id.as_str()) == settings.model.as_deref())
+            .any(|m| {
+                settings
+                    .model
+                    .as_deref()
+                    .is_some_and(|id| crate::catalog::model_matches_id(kind, m, id))
+            })
     {
         return Err("Unknown model; run models.list for exact model IDs".into());
     }
@@ -200,7 +213,11 @@ pub fn launch_settings(
     let selected = settings
         .model
         .as_deref()
-        .and_then(|id| models.iter().find(|m| m.id == id));
+        .and_then(|id| {
+            models
+                .iter()
+                .find(|m| crate::catalog::model_matches_id(kind, m, id))
+        });
     let mut values: HashMap<String, String> = input
         .get("modelSettings")
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))

@@ -1564,6 +1564,7 @@ impl Monos {
                     inherited.effort = effort;
                     inherited.model_settings.clear();
                     inherited.fast = false;
+                    inherited.thinking = None;
                     inherited.service_tier = None;
                 }
             }

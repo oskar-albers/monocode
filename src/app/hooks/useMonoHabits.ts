@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import type { ControlOutcome } from "../../features/orchestration/model/orchestration";
 import {
   newSession,
+  HARNESSES,
   type Block,
   type MonoSpawnedSession,
   type Session,
@@ -82,12 +83,25 @@ const POLL_MS = 2_000;
 function habitRunModel(harness: Session["harness"], model: string): string {
   const resolved = resolveModel(harness, model);
   const catalog = modelsFor(harness);
-  // An empty catalog has no stored model to validate, so use the harness
-  // default (the Codex CLI default when no model id is available).
-  if (catalog.length === 0) return resolveModel(harness).id;
+  // Keep the saved choice while discovery is pending, unless it clearly names
+  // a different harness. The CLI can use that saved id without a catalog.
+  if (catalog.length === 0)
+    return clearlyForeignModel(harness, model)
+      ? resolveModel(harness).id
+      : model;
   return catalog.some((entry) => entry.id === resolved.id)
     ? resolved.id
     : resolveModel(harness).id;
+}
+
+function clearlyForeignModel(harness: Session["harness"], model: string): boolean {
+  const colon = model.indexOf(":");
+  const prefix = colon < 0 ? undefined : HARNESSES.find((id) => id === model.slice(0, colon));
+  if (prefix && prefix !== harness) return true;
+  const id = prefix === harness ? model.slice(colon + 1) : model;
+  if (harness === "claude") return /^(gpt-|claude-gpt-|o1-|o3-)/.test(id);
+  if (harness === "codex") return /^(claude-|opus$|sonnet$|haiku$)/.test(id);
+  return false;
 }
 
 /** The last thing the run said, which is its message to the user. */

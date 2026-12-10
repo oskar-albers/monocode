@@ -397,7 +397,11 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// it. A model from another known harness is cleared when discovery is
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
-    if let Some(model) = current.filter(|id| available.iter().any(|m| m.id == *id)) {
+    if let Some(model) = current.filter(|id| {
+        available
+            .iter()
+            .any(|m| model_matches_id(kind, m, id))
+    }) {
         return Some(model.to_owned());
     }
     if let Some(model) = available
@@ -411,6 +415,18 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
         return None;
     }
     current.map(str::to_owned)
+}
+
+pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
+    let normalized = crate::store::native_model(id, kind.id());
+    std::iter::once(model.id.as_str())
+        .chain(model.alias_target.as_deref())
+        .any(|candidate| {
+            candidate == id
+                || normalized.as_deref().is_some_and(|id| {
+                    crate::store::native_model(candidate, kind.id()).as_deref() == Some(id)
+                })
+        })
 }
 
 fn known_foreign_model(kind: Kind, id: &str) -> bool {
@@ -944,6 +960,15 @@ mod tests {
         assert_eq!(
             run_model(Kind::Claude, Some("claude-sonnet-5-4"), &[]),
             Some("claude-sonnet-5-4".into())
+        );
+        let alias = Model {
+            id: "opus".into(),
+            alias_target: Some("claude-opus-5-5".into()),
+            ..model("opus", "Opus")
+        };
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-opus-5-5"), &[alias]),
+            Some("claude-opus-5-5".into())
         );
     }
 

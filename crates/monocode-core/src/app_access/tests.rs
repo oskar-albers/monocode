@@ -113,6 +113,50 @@ fn operator_launch_replaces_an_inherited_model_missing_from_the_harness_catalog(
 }
 
 #[test]
+fn operator_launch_preserves_a_concrete_id_advertised_as_an_alias_target() {
+    let alias = Model {
+        id: "opus".into(),
+        name: "Opus".into(),
+        alias_target: Some("claude-opus-5-5".into()),
+        efforts: vec!["low".into(), "high".into()],
+        default_effort: Some("low".into()),
+        fast: true,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue","effort":"high"}),
+        "claude",
+        Settings {
+            model: Some("claude:opus-5-5".into()),
+            ..Default::default()
+        },
+        Kind::Claude,
+        &[alias],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude:opus-5-5"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn inherited_models_require_catalog_discovery_before_launch() {
+    assert!(launch_needs_model_catalog(
+        &json!({"prompt":"Continue"}),
+        &Settings {
+            model: Some("claude:opus-5-5".into()),
+            ..Default::default()
+        }
+    ));
+    assert!(!launch_needs_model_catalog(
+        &json!({"prompt":"Continue"}),
+        &Settings::default()
+    ));
+}
+
+#[test]
 fn operator_thread_access_survives_reopen_without_enabling_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     for shared in [false, true] {

@@ -89,6 +89,7 @@ function setup(
   reply: string,
   approve?: { wait: Promise<void> },
   waitingHabit = false,
+  monoOverrides: Partial<Session> = {},
 ) {
   stored = [
     {
@@ -108,18 +109,23 @@ function setup(
   ];
   if (waitingHabit)
     stored.push({ ...stored[0], id: "h2", name: "Waiting habit" });
-  const host = makeHost(reply, approve);
+  const host = makeHost(reply, approve, monoOverrides);
   mountHost(host);
   return host;
 }
 
-function makeHost(reply: string, approve?: { wait: Promise<void> }) {
+function makeHost(
+  reply: string,
+  approve?: { wait: Promise<void> },
+  monoOverrides: Partial<Session> = {},
+) {
   const mono = {
     id: "mono",
     cwd: "/code/app",
     harness: "claude",
     model: "claude:gpt-6.2-sol",
     blocks: [],
+    ...monoOverrides,
   } as unknown as Session;
   const sessions: Session[] = [mono];
   const host = {
@@ -259,6 +265,32 @@ it("uses the Mono harness default when its saved model is unavailable", async ()
     harness: "claude",
     model: "claude:sonnet-5",
   });
+});
+
+it("keeps a saved Codex model while its catalog is empty during discovery", async () => {
+  const host = setup("CI is red on main since #712.", undefined, false, {
+    harness: "codex",
+    model: "codex:gpt-6.2-sol",
+  });
+
+  await vi.waitFor(() => expect(host.run).toHaveBeenCalled());
+
+  expect(host.add.mock.calls[0][0]).toMatchObject({
+    harness: "codex",
+    model: "codex:gpt-6.2-sol",
+  });
+});
+
+it("drops a clearly Claude model when the Codex catalog is empty", async () => {
+  const host = setup("CI is red on main since #712.", undefined, false, {
+    harness: "codex",
+    model: "claude:opus-5-5",
+  });
+
+  await vi.waitFor(() => expect(host.run).toHaveBeenCalled());
+
+  expect(host.add.mock.calls[0][0]).toMatchObject({ harness: "codex" });
+  expect(host.add.mock.calls[0][0].model).not.toBe("claude:opus-5-5");
 });
 
 it("posts nothing when the run has nothing to say", async () => {
