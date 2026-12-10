@@ -398,12 +398,13 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
     if let Some(model) = current.and_then(|id| {
+        let suffix = id.find('[').map(|index| &id[index..]).unwrap_or("");
         available.iter().find_map(|model| {
             if !model_matches_id(kind, model, id) {
                 return None;
             }
             let normalized = crate::store::native_model(id, kind.id());
-            model
+            let normalized = model
                 .alias_target
                 .as_deref()
                 .filter(|target| {
@@ -412,7 +413,8 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
                     })
                 })
                 .map(str::to_owned)
-                .or_else(|| Some(model.id.clone()))
+                .unwrap_or_else(|| model.id.clone());
+            Some(format!("{normalized}{suffix}"))
         })
     }) {
         return Some(model);
@@ -1010,6 +1012,10 @@ mod tests {
         assert_eq!(
             run_model(Kind::Claude, Some("claude:opus-5-5"), &aliases),
             Some("claude-opus-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5[1m]"), &aliases),
+            Some("claude-opus-5-5[1m]".into())
         );
     }
 
