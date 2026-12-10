@@ -398,15 +398,7 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
     if let Some(model) = current.and_then(|id| {
-        let exact_id = available.iter().find(|model| model.id == id);
-        let exact_alias = available
-            .iter()
-            .find(|model| model.alias_target.as_deref() == Some(id));
-        let model = exact_id.or(exact_alias).or_else(|| {
-            available
-                .iter()
-                .find(|model| model_matches_id(kind, model, id))
-        })?;
+        let model = model_for_id(kind, available, id)?;
         let normalized = catalog_model_id(kind, id);
         let resolved = if model.id == id {
             model.id.clone()
@@ -437,6 +429,24 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
         return None;
     }
     current.and_then(|id| catalog_model_id(kind, id).map(|model| preserve_context(kind, id, model)))
+}
+
+/// Find the catalog entry for an ID, preferring an exact advertised ID over
+/// aliases or normalized matches elsewhere in the catalog.
+pub fn model_for_id<'a>(kind: Kind, available: &'a [Model], id: &str) -> Option<&'a Model> {
+    available
+        .iter()
+        .find(|model| model.id == id)
+        .or_else(|| {
+            available
+                .iter()
+                .find(|model| model.alias_target.as_deref() == Some(id))
+        })
+        .or_else(|| {
+            available
+                .iter()
+                .find(|model| model_matches_id(kind, model, id))
+        })
 }
 
 fn preserve_context(kind: Kind, current: &str, model: String) -> String {

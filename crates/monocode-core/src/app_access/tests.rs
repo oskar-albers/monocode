@@ -147,6 +147,44 @@ fn operator_launch_preserves_a_concrete_id_advertised_as_an_alias_target() {
 }
 
 #[test]
+fn operator_launch_validates_effort_against_exact_model_before_alias() {
+    let alias = Model {
+        id: "opus".into(),
+        name: "Opus alias".into(),
+        alias_target: Some("claude-opus-5-5".into()),
+        efforts: vec!["low".into()],
+        default_effort: Some("low".into()),
+        fast: false,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let exact = Model {
+        id: "claude-opus-5-5".into(),
+        name: "Opus 5.5".into(),
+        alias_target: None,
+        efforts: vec!["high".into()],
+        default_effort: Some("high".into()),
+        fast: false,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue","model":"claude-opus-5-5","effort":"high"}),
+        "claude",
+        Settings::default(),
+        Kind::Claude,
+        &[alias, exact],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+}
+
+#[test]
 fn inherited_models_require_catalog_discovery_before_launch() {
     assert!(launch_needs_model_catalog(
         &json!({"prompt":"Continue"}),

@@ -210,12 +210,10 @@ pub fn launch_settings(
         settings.model = Some(model);
     }
     if input.get("model").is_some()
-        && !models.iter().any(|m| {
-            settings
-                .model
-                .as_deref()
-                .is_some_and(|id| crate::catalog::model_matches_id(kind, m, id))
-        })
+        && !settings
+            .model
+            .as_deref()
+            .is_some_and(|id| crate::catalog::model_for_id(kind, models, id).is_some())
     {
         return Err("Unknown model; run models.list for exact model IDs".into());
     }
@@ -235,11 +233,10 @@ pub fn launch_settings(
         settings.thinking = None;
         settings.service_tier = None;
     }
-    let selected = settings.model.as_deref().and_then(|id| {
-        models
-            .iter()
-            .find(|m| crate::catalog::model_matches_id(kind, m, id))
-    });
+    let selected = settings
+        .model
+        .as_deref()
+        .and_then(|id| crate::catalog::model_for_id(kind, models, id));
     let mut values: HashMap<String, String> = input
         .get("modelSettings")
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
