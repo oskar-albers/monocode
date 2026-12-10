@@ -393,6 +393,40 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
     Ok(models)
 }
 
+/// Keep an inherited model only while the selected harness still advertises
+/// it. A model from another known harness is cleared when discovery is
+/// unavailable, allowing that harness to use its own default.
+pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
+    if let Some(model) = current.filter(|id| available.iter().any(|m| m.id == *id)) {
+        return Some(model.to_owned());
+    }
+    if let Some(model) = available
+        .iter()
+        .find(|m| m.default)
+        .or_else(|| available.first())
+    {
+        return Some(model.id.clone());
+    }
+    if current.is_some_and(|id| known_foreign_model(kind, id)) {
+        return None;
+    }
+    current.map(str::to_owned)
+}
+
+fn known_foreign_model(kind: Kind, id: &str) -> bool {
+    let id = id.split_once(':').map_or(id, |(_, model)| model);
+    match kind {
+        Kind::Claude => {
+            id.starts_with("gpt-")
+                || id.starts_with("claude-gpt-")
+                || id.starts_with("o1-")
+                || id.starts_with("o3-")
+        }
+        Kind::Codex => id.starts_with("claude-") || matches!(id, "opus" | "sonnet" | "haiku"),
+        _ => false,
+    }
+}
+
 fn model(id: &str, name: &str) -> Model {
     Model {
         id: id.into(),
@@ -882,6 +916,36 @@ fn query_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_model_replaces_unavailable_and_cross_harness_models() {
+        let current = model("claude-sonnet-5-5", "Sonnet");
+        let mut fallback = model("claude-haiku-5-5", "Haiku");
+        fallback.default = true;
+        let available = [current.clone(), fallback.clone()];
+
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-5"), &available),
+            Some("claude-sonnet-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("gpt-6.2-sol"), &available),
+            Some("claude-haiku-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-4"), &available),
+            Some("claude-haiku-5-5".into())
+        );
+        assert_eq!(run_model(Kind::Claude, Some("gpt-6.2-sol"), &[]), None);
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:gpt-6.2-sol"), &[]),
+            None
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-4"), &[]),
+            Some("claude-sonnet-5-4".into())
+        );
+    }
 
     #[test]
     fn cached_catalogs_are_account_scoped_and_invalidated_together() {

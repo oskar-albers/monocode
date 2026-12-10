@@ -68,6 +68,51 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
 }
 
 #[test]
+fn operator_launch_replaces_an_inherited_model_missing_from_the_harness_catalog() {
+    let mut fallback = Model {
+        id: "claude-sonnet-5-5".into(),
+        name: "Sonnet".into(),
+        alias_target: None,
+        efforts: vec!["low".into()],
+        default_effort: Some("low".into()),
+        fast: false,
+        thinking: false,
+        default: true,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = Settings {
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue"}),
+        "claude",
+        settings,
+        Kind::Claude,
+        &[fallback.clone()],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(settings.effort, None);
+
+    fallback.default = false;
+    let settings = launch_settings(
+        &json!({"prompt":"Continue"}),
+        "claude",
+        Settings {
+            model: Some("claude-sonnet-5-4".into()),
+            ..Default::default()
+        },
+        Kind::Claude,
+        &[fallback],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5-5"));
+}
+
+#[test]
 fn operator_thread_access_survives_reopen_without_enabling_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     for shared in [false, true] {

@@ -165,6 +165,7 @@ pub fn launch_settings(
     crate::mono::api::validate("sessions.start", input)?;
     let requested =
         optional_text(input, "model", 512)?.and_then(|m| crate::store::native_model(&m, kind.id()));
+    let has_requested_model = requested.is_some();
     let changing = source_provider != kind.id()
         || requested
             .as_ref()
@@ -180,12 +181,6 @@ pub fn launch_settings(
     if let Some(model) = requested {
         settings.model = Some(model);
     }
-    let selected = settings
-        .model
-        .as_deref()
-        .and_then(|id| models.iter().find(|m| m.id == id))
-        .or_else(|| models.iter().find(|m| m.default))
-        .or_else(|| models.first());
     if input.get("model").is_some()
         && !models
             .iter()
@@ -193,9 +188,19 @@ pub fn launch_settings(
     {
         return Err("Unknown model; run models.list for exact model IDs".into());
     }
-    if settings.model.is_none() {
-        settings.model = selected.map(|m| m.id.clone());
+    let inherited_model = settings.model.clone();
+    settings.model = crate::catalog::run_model(kind, settings.model.as_deref(), models);
+    if !has_requested_model && inherited_model != settings.model {
+        settings.effort = None;
+        settings.model_settings.clear();
+        settings.fast = false;
+        settings.thinking = None;
+        settings.service_tier = None;
     }
+    let selected = settings
+        .model
+        .as_deref()
+        .and_then(|id| models.iter().find(|m| m.id == id));
     let mut values: HashMap<String, String> = input
         .get("modelSettings")
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
