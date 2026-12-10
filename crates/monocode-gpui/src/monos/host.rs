@@ -55,17 +55,13 @@ impl Monos {
         }
         Ok(mono)
     }
+    fn finish_uncached(&mut self, call: Call, result: Result<Value, String>) {
+        self.app_pending.remove(&(call.session, call.request_id.clone()));
+        let _ = call.reply.send(result);
+    }
     fn finish_call(&mut self, call: Call, result: Result<Value, String>, cx: &mut Context<Self>) {
         let key = (call.session, call.request_id.clone());
         self.app_pending.remove(&key);
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.starts_with("Claude usage at "))
-        {
-            let _ = call.reply.send(result);
-            return;
-        }
         if self.app_results.len() > 1024
             && let Some(key) = self.app_results.keys().next().cloned()
         {
@@ -108,6 +104,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let mut start_denial = None;
                 let result = result.map(|(value, effect)| {
                     match effect {
                         Effect::None => (),
@@ -122,6 +119,28 @@ impl Monos {
                         }
                         Effect::Start(summary, settings, _prompt, draft, placement) => {
                             let id = summary.id;
+                            let denial = this.app_caller(&call).and_then(|current| {
+                                current.project(Some(&summary.cwd))?;
+                                if summary.provider == Kind::Claude.id() {
+                                    crate::accounts::get(cx)
+                                        .and_then(|center| center.read(cx).usage_gate_error(
+                                            Kind::Claude,
+                                            &settings.account.id,
+                                            app::UsageGateAction::Start,
+                                            now_ms() as i64,
+                                        ))
+                                        .map_or(Ok(()), Err)
+                                } else {
+                                    Ok(())
+                                }
+                            }).err();
+                            if let Some(error) = denial {
+                                // The grant/quota may have changed while model lookup
+                                // and checkout ran. Do not install the new session.
+                                let _ = locked(&this.store).and_then(|mut store| store.delete(id));
+                                start_denial = Some(error);
+                                return value;
+                            }
                             let caller = call.session;
                             let origin = this
                                 .chats
@@ -167,6 +186,10 @@ impl Monos {
                     this.changed(cx);
                     value
                 });
+                if let Some(error) = start_denial {
+                    this.finish_uncached(call, Err(error));
+                    return;
+                }
                 this.finish_call(call, result, cx);
             });
         })
@@ -353,7 +376,7 @@ impl Monos {
             && let Some(error) = crate::accounts::get(cx)
                 .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, now_ms() as i64))
         {
-            self.finish_call(call, Err(error), cx);
+            self.finish_uncached(call, Err(error));
             return;
         }
         let result = match action.as_str() {
@@ -529,8 +552,20 @@ impl Monos {
                     }
                     match text(&input, "prompt", 65536) {
                         Ok(prompt) => {
+                            let send_settings = match view.read(cx).app_action_settings(cx) {
+                                Ok(settings) => settings,
+                                Err(error) => {
+                                    self.finish_call(call, Err(error), cx);
+                                    return;
+                                }
+                            };
                             let sent = view.update(cx, |v, cx| {
-                                v.mono_external_send(prompt, action == "sessions.draft", cx)
+                                v.mono_external_send(
+                                    prompt,
+                                    action == "sessions.draft",
+                                    send_settings,
+                                    cx,
+                                )
                             });
                             if let Err(e) = sent {
                                 self.finish_call(call, Err(e), cx);

@@ -25,7 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const USAGE_GATE_MAX_AGE: Duration = Duration::from_secs(5 * 60);
+// The visible account snapshot refreshes every 15 minutes (5 after reset).
+// Keep it usable through that interval plus a one-minute scheduling margin.
+const USAGE_GATE_MAX_AGE: Duration = Duration::from_secs(16 * 60);
 
 pub(crate) struct Shared(pub Entity<Accounts>);
 impl Global for Shared {}
@@ -910,8 +912,8 @@ mod tests {
         let mut state = Cached::default();
         assert!(state.fresh_snapshot(10_000).is_none());
         state.snapshot = Some(snapshot);
-        assert!(state.fresh_snapshot(10_000 + 5 * 60 * 1000).is_some());
-        assert!(state.fresh_snapshot(10_001 + 5 * 60 * 1000).is_none());
+        assert!(state.fresh_snapshot(10_000 + 16 * 60 * 1000).is_some());
+        assert!(state.fresh_snapshot(10_001 + 16 * 60 * 1000).is_none());
         assert!(state.fresh_snapshot(9_999).is_none());
     }
     #[test]

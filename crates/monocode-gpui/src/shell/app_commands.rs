@@ -43,22 +43,17 @@ impl Shell {
             Err(error) => self.error = Some(format!("Operator app access: {error}")),
         }
     }
+    fn finish_app_call_uncached(&mut self, call: Call, result: Result<Value, String>) {
+        self.app_pending
+            .remove(&(call.session, call.request_id.clone()));
+        let _ = call.reply.send(result);
+    }
     fn finish_app_call(
         &mut self,
         call: Call,
         result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
-        if result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.starts_with("Claude usage at "))
-        {
-            self.app_pending
-                .remove(&(call.session, call.request_id.clone()));
-            let _ = call.reply.send(result);
-            return;
-        }
         if !mutating(&call.action) {
             self.app_pending
                 .remove(&(call.session, call.request_id.clone()));
@@ -101,12 +96,32 @@ impl Shell {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let mut start_denial = None;
                 let result = result.map(|(value, effect)| {
                     match effect {
                         Effect::None => (),
                         Effect::Start(start) => {
                             let (summary, settings, draft, reveal, placement) = *start;
                             let id = summary.id;
+                            let denial = this.authorize_app_call(&call, cx).and_then(|_| {
+                                if summary.provider == Kind::Claude.id() {
+                                    crate::accounts::get(cx)
+                                        .and_then(|center| center.read(cx).usage_gate_error(
+                                            Kind::Claude,
+                                            &settings.account.id,
+                                            app::UsageGateAction::Start,
+                                            monocode_core::usage::now_ms(),
+                                        ))
+                                        .map_or(Ok(()), Err)
+                                } else {
+                                    Ok(())
+                                }
+                            }).err();
+                            if let Some(error) = denial {
+                                let _ = locked(&this.store).and_then(|mut store| store.delete(id));
+                                start_denial = Some(error);
+                                return value;
+                            }
                             this.draft_sessions.insert(id);
                             this.sidebar_hidden_sessions.remove(&id);
                             this.session_worktrees
@@ -138,6 +153,10 @@ impl Shell {
                     cx.notify();
                     value
                 });
+                if let Some(error) = start_denial {
+                    this.finish_app_call_uncached(call, Err(error));
+                    return;
+                }
                 this.finish_app_call(call, result, cx);
             });
         })
@@ -367,7 +386,7 @@ impl Shell {
             && let Some(error) = crate::accounts::get(cx)
                 .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, monocode_core::usage::now_ms()))
         {
-            self.finish_app_call(call, Err(error), cx);
+            self.finish_app_call_uncached(call, Err(error));
             return;
         }
         let result: Result<Value, String> = match action.as_str() {

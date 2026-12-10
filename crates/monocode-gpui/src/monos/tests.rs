@@ -650,6 +650,33 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
     }
 }
 
+fn cache_claude_usage(s: &Setup, account: &str, used_percent: f64, cx: &mut TestAppContext) {
+    cx.update(|cx| crate::accounts::install(s.store.clone(), cx));
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        let key = crate::accounts::Key::new(
+            Kind::Claude,
+            center.profile(account),
+            None,
+        );
+        center.usage.insert(
+            key,
+            crate::accounts::Cached {
+                snapshot: Some(monocode_core::usage::Snapshot {
+                    windows: vec![monocode_core::usage::Window {
+                        used_percent,
+                        minutes: 300,
+                        resets_at: None,
+                    }],
+                    updated_at: monocode_core::usage::now_ms(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    });
+}
+
 fn call(
     s: &Setup,
     request: &str,
@@ -674,6 +701,87 @@ fn call(
     cx.run_until_parked();
     rx
 }
+
+#[gpui::test]
+fn claude_stop_denial_is_enforced_at_app_api_and_same_request_can_retry(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 95., cx);
+    let input = json!({
+        "project":s.project,
+        "harness":"claude",
+        "prompt":"Review quietly",
+        "draft":true
+    });
+    let denied = call(&s, "retry-after-reset", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(denied.contains("stop"), "{denied}");
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
+    let retried = call(&s, "retry-after-reset", "sessions.start", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried["accepted"], true);
+}
+
+#[gpui::test]
+fn claude_send_gate_uses_the_saved_account_that_will_submit(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 0., cx);
+    let started = call(
+        &s,
+        "make-claude-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"claude","prompt":"Existing question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let settings = Settings {
+        // Persisted settings have the default account, while the loaded live
+        // conversation below uses its named Claude profile.
+        account: Default::default(),
+        revision: 2,
+        usage_limit: Some(Default::default()),
+        ..Default::default()
+    };
+    locked(&s.store).unwrap().save_agent_settings(target, &settings).unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    let runtime_profile = cx.update(|cx| {
+        crate::accounts::get(cx)
+            .unwrap()
+            .read(cx)
+            .profile("saved-account")
+    });
+    view.update(cx, |view, _| {
+        view.settings.account = runtime_profile;
+        view.settings.revision = 2;
+        view.settings.usage_limit = Some(Default::default());
+    });
+    cache_claude_usage(&s, "saved-account", 95., cx);
+    let input = json!({"project":s.project,"sessionId":target,"prompt":"Reply"});
+    let denied = call(&s, "account-used", "sessions.send", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    cache_claude_usage(&s, "saved-account", 70., cx);
+    let retried = call(&s, "account-used", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried["accepted"], true);
+}
+
 #[gpui::test]
 fn settings_match_react_dialog_and_left_navigation_geometry(cx: &mut TestAppContext) {
     let s = setup(cx);

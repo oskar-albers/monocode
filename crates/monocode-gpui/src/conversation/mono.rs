@@ -14,7 +14,7 @@ pub(super) struct ChatState {
     pub(super) delivered: std::collections::HashSet<String>,
     pub(super) sending: Option<String>,
     pub(super) failed: Vec<(String, String)>,
-    pub(super) external: Option<(String, bool)>,
+    pub(super) external: Option<(String, bool, Settings)>,
     /// ModelPicker with `hideSettings`: the model list opens on its own.
     pub(super) models: Option<(Entity<ModelList>, Vec<Subscription>)>,
     /// The setting pills' anchors, by `ComposerMenu::Setting` index.
@@ -35,7 +35,8 @@ impl Conversation {
     /// this session, even when its conversation entity has not finished loading.
     pub(crate) fn app_action_settings(&self, cx: &App) -> Result<Settings, String> {
         let mut settings = self.settings.clone();
-        if let Some(mut saved) = locked(&self.store)?.agent_settings(self.summary.id)?
+        if !self.loaded
+            && let Some(mut saved) = locked(&self.store)?.agent_settings(self.summary.id)?
             && saved.revision >= settings.revision
         {
             if !self.summary.has_messages
@@ -52,6 +53,11 @@ impl Conversation {
                     .unwrap_or_default();
             }
             settings = saved;
+        }
+        if settings.account.id != monocode_core::accounts::DEFAULT {
+            if let Some(center) = crate::accounts::get(cx) {
+                settings.account = center.read(cx).profile(&settings.account.id);
+            }
         }
         Ok(settings)
     }
@@ -132,6 +138,7 @@ impl Conversation {
         &mut self,
         prompt: String,
         draft: bool,
+        settings: Settings,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.busy
@@ -141,7 +148,7 @@ impl Conversation {
         {
             return Err("Session is busy or has an unsent draft".into());
         }
-        self.mono_ui.external = Some((prompt, draft));
+        self.mono_ui.external = Some((prompt, draft, settings));
         if self.history_ready() {
             self.mono_flush_external(cx);
         } else {
@@ -154,11 +161,26 @@ impl Conversation {
         if !self.history_ready() || self.stopping {
             return;
         }
-        if let Some((prompt, draft)) = self.mono_ui.external.take() {
+        if let Some((prompt, draft, settings)) = self.mono_ui.external.take() {
+            if !draft
+                && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                    center.read(cx).usage_gate_error(
+                        Kind::from_id(&self.summary.provider),
+                        &settings.account.id,
+                        monocode_core::app_access::UsageGateAction::Send,
+                        monocode_core::usage::now_ms(),
+                    )
+                })
+            {
+                self.status = error;
+                cx.emit(SessionChanged);
+                cx.notify();
+                return;
+            }
             if draft {
                 self.input.update(cx, |i, cx| i.set_text(prompt, cx));
             } else {
-                self.install_transfer(self.settings.clone(), Some(prompt), cx);
+                self.install_transfer(settings, Some(prompt), cx);
             }
         }
     }
@@ -1452,6 +1474,10 @@ mod tests {
         };
         store.save_agent_settings(session.id, &saved).unwrap();
         let store = Arc::new(Mutex::new(store));
+        let expected_root = cx.update(|cx| {
+            crate::accounts::install(store.clone(), cx);
+            crate::accounts::get(cx).unwrap().read(cx).root.clone()
+        });
         let view = cx.new(|cx| Conversation::new(session, store, cx));
         view.update(cx, |view, _| {
             view.settings.account = Profile::new("stale-memory-account", Path::new("/account-root"));
@@ -1459,6 +1485,7 @@ mod tests {
 
         let resolved = view.read_with(cx, |view, cx| view.app_action_settings(cx).unwrap());
         assert_eq!(resolved.account.id, "saved-account");
+        assert_eq!(resolved.account.root.as_ref(), Some(&expected_root));
     }
 
     #[gpui::test]
