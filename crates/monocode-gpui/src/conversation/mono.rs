@@ -14,7 +14,13 @@ pub(super) struct ChatState {
     pub(super) delivered: std::collections::HashSet<String>,
     pub(super) sending: Option<String>,
     pub(super) failed: Vec<(String, String)>,
-    pub(super) external: Option<(String, bool, Settings)>,
+    pub(super) external: Option<(
+        String,
+        bool,
+        Settings,
+        serde_json::Value,
+        async_channel::Sender<Result<serde_json::Value, String>>,
+    )>,
     /// ModelPicker with `hideSettings`: the model list opens on its own.
     pub(super) models: Option<(Entity<ModelList>, Vec<Subscription>)>,
     /// The setting pills' anchors, by `ComposerMenu::Setting` index.
@@ -134,11 +140,19 @@ impl Conversation {
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono_ui.external.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn mono_unload_history_for_test(&mut self) {
+        self.loaded = true;
+        self.history_unloaded = true;
+        self.status = "Ready".into();
+    }
     pub(crate) fn mono_external_send(
         &mut self,
         prompt: String,
         draft: bool,
         settings: Settings,
+        response: serde_json::Value,
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.busy
@@ -148,7 +162,7 @@ impl Conversation {
         {
             return Err("Session is busy or has an unsent draft".into());
         }
-        self.mono_ui.external = Some((prompt, draft, settings));
+        self.mono_ui.external = Some((prompt, draft, settings, response, reply));
         if self.history_ready() {
             self.mono_flush_external(cx);
         } else {
@@ -161,7 +175,7 @@ impl Conversation {
         if !self.history_ready() || self.stopping {
             return;
         }
-        if let Some((prompt, draft, settings)) = self.mono_ui.external.take() {
+        if let Some((prompt, draft, settings, response, reply)) = self.mono_ui.external.take() {
             if !draft
                 && let Some(error) = crate::accounts::get(cx).and_then(|center| {
                     center.read(cx).usage_gate_error(
@@ -173,6 +187,7 @@ impl Conversation {
                 })
             {
                 self.status = error;
+                let _ = reply.try_send(Err(self.status.clone()));
                 cx.emit(SessionChanged);
                 cx.notify();
                 return;
@@ -182,6 +197,7 @@ impl Conversation {
             } else {
                 self.install_transfer(settings, Some(prompt), cx);
             }
+            let _ = reply.try_send(Ok(response));
         }
     }
     pub(crate) fn mono_attention(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {

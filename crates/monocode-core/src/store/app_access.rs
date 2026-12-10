@@ -77,6 +77,55 @@ impl Store {
         Ok((session, true))
     }
 
+    /// Undo a launch that was reserved in storage but rejected before install.
+    /// Keep its fingerprint so the same request ID can reserve a new session.
+    pub fn rollback_app_session(
+        &mut self,
+        caller: i64,
+        request: &str,
+        fingerprint: &str,
+        id: i64,
+    ) -> Result<(), String> {
+        let key = format!(
+            "operator-app-launch:{caller}:{}",
+            crate::mono::files::content_hash(request)
+        );
+        let previous = self
+            .setting(&key)?
+            .map(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string()))
+            .transpose()?;
+        if !previous.as_ref().is_some_and(|value| {
+            value["fingerprint"] == fingerprint && value["sessionId"].as_i64() == Some(id)
+        }) {
+            return Err("The app session reservation changed before rollback".into());
+        }
+        self.save_setting(&key, &json!({"fingerprint":fingerprint}).to_string())?;
+        self.delete(id)
+    }
+
+    /// Roll back an Operator launch rejected after its checkout was created.
+    pub fn rollback_app_launch(
+        &mut self,
+        caller: i64,
+        request: &str,
+        fingerprint: &str,
+        id: i64,
+        project: &std::path::Path,
+        checkout: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let session = self.rollback_app_session(caller, request, fingerprint, id);
+        let worktree = checkout
+            .map(|checkout| crate::git::remove_created_worktree(project, checkout))
+            .transpose();
+        match (session, worktree) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
+            (Err(session), Err(worktree)) => Err(format!(
+                "{session}; worktree rollback failed: {worktree}"
+            )),
+        }
+    }
+
     pub fn app_conversation(
         &self,
         id: i64,

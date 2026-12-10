@@ -772,3 +772,48 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
             .unwrap();
     }
 }
+
+#[test]
+fn rolled_back_launch_reservation_can_be_retried_with_the_same_request_id() {
+    for shared in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        crate::git::git(&project, &["init", "-b", "main"]).unwrap();
+        crate::git::git(&project, &["config", "user.name", "Native review"]).unwrap();
+        crate::git::git(&project, &["config", "user.email", "native@example.invalid"]).unwrap();
+        std::fs::write(project.join("file"), "contents\n").unwrap();
+        crate::git::git(&project, &["add", "file"]).unwrap();
+        crate::git::git(&project, &["-c", "commit.gpgsign=false", "commit", "-m", "Initial"]).unwrap();
+        let project = project.to_string_lossy().into_owned();
+        let mut store = if shared {
+            Store::open_monocode(Path::new(":memory:")).unwrap()
+        } else {
+            Store::open(Path::new(":memory:")).unwrap()
+        };
+        let caller = store.create("codex", &project).unwrap();
+        let (first, fresh) = store
+            .create_app_session(caller.id, "late-denial", "same-fingerprint", "claude", &project)
+            .unwrap();
+        assert!(fresh);
+        let checkout = crate::git::create_worktree(Path::new(&project), "HEAD", first.id).unwrap();
+
+        store.rollback_app_launch(
+            caller.id,
+            "late-denial",
+            "same-fingerprint",
+            first.id,
+            Path::new(&project),
+            Some(&checkout),
+        ).unwrap();
+        assert!(!checkout.exists());
+        assert_eq!(crate::git::worktrees(Path::new(&project)).unwrap().len(), 1);
+
+        let (retry, fresh) = store
+            .create_app_session(caller.id, "late-denial", "same-fingerprint", "claude", &project)
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(store.sessions().unwrap().len(), 2);
+        assert_eq!(retry.provider, "claude");
+    }
+}

@@ -337,6 +337,25 @@ pub fn create_worktree(cwd: &Path, base: &str, session: i64) -> Result<PathBuf, 
     Ok(path)
 }
 
+/// Remove a worktree created by an app launch, including its temporary branch.
+pub fn remove_created_worktree(cwd: &Path, path: &Path) -> Result<(), String> {
+    if crate::files::remote::is_remote(cwd) {
+        return Err("Cannot roll back a remotely created worktree".into());
+    }
+    let tree = worktrees(cwd)?
+        .into_iter()
+        .find(|tree| crate::files::path_key(&tree.path) == crate::files::path_key(&path.to_string_lossy()))
+        .ok_or("The launch worktree is no longer registered")?;
+    if tree.main {
+        return Err("Refusing to remove the project worktree".into());
+    }
+    git(cwd, &["worktree", "remove", "--force", &tree.path])?;
+    if let Some(branch) = tree.branch.filter(|branch| branch.starts_with("mc/native-")) {
+        git(cwd, &["branch", "-D", &branch])?;
+    }
+    Ok(())
+}
+
 /// SidebarWorktreeSwitcher: create a named copy from the selected checkout's
 /// HEAD, alongside the main project's other worktrees. Existing files and
 /// branches are never replaced.
@@ -688,5 +707,32 @@ mod tests {
             "origin/remote-feature"
         );
         assert!(create_branch(&cwd, "--orphan").is_err());
+    }
+
+    #[test]
+    fn removes_a_launch_worktree_and_its_temporary_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        git(&cwd, &["init", "-b", "main"]).unwrap();
+        git(&cwd, &["config", "user.name", "Native review"]).unwrap();
+        git(&cwd, &["config", "user.email", "native@example.invalid"]).unwrap();
+        std::fs::write(cwd.join("file"), "main\n").unwrap();
+        git(&cwd, &["add", "file"]).unwrap();
+        git(&cwd, &["-c", "commit.gpgsign=false", "commit", "-m", "Initial"]).unwrap();
+
+        let tree = create_worktree(&cwd, "HEAD", 42).unwrap();
+        let branch = snapshot(&tree).unwrap().current.unwrap();
+        remove_created_worktree(&cwd, &tree).unwrap();
+
+        assert!(!tree.exists());
+        assert!(
+            !snapshot(&cwd)
+                .unwrap()
+                .branches
+                .iter()
+                .any(|entry| entry.name == branch)
+        );
+        assert_eq!(worktrees(&cwd).unwrap().len(), 1);
     }
 }

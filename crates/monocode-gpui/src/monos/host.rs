@@ -551,11 +551,14 @@ impl Monos {
                                 self.finish_uncached(call, Err(error));
                                 return;
                             }
+                            let (reply, result) = async_channel::bounded(1);
                             let sent = view.update(cx, |v, cx| {
                                 v.mono_external_send(
                                     prompt,
                                     action == "sessions.draft",
                                     send_settings,
+                                    json!({"accepted":true}),
+                                    reply,
                                     cx,
                                 )
                             });
@@ -590,7 +593,21 @@ impl Monos {
                                 }
                                 self.save(cx);
                             }
-                            Ok(json!({"accepted":true}))
+                            cx.spawn(async move |this, cx| {
+                                let result = result
+                                    .recv()
+                                    .await
+                                    .unwrap_or_else(|_| Err("Session send was cancelled".into()));
+                                let _ = this.update_in(cx, |this, _, cx| {
+                                    if result.is_err() {
+                                        this.finish_uncached(call, result);
+                                    } else {
+                                        this.finish_call(call, result, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                            return;
                         }
                         Err(e) => Err(e),
                     }

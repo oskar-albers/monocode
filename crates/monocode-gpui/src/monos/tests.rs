@@ -684,6 +684,18 @@ fn call(
     input: Value,
     cx: &mut TestAppContext,
 ) -> mpsc::Receiver<Result<Value, String>> {
+    let rx = begin_call(s, request, action, input, cx);
+    cx.run_until_parked();
+    rx
+}
+
+fn begin_call(
+    s: &Setup,
+    request: &str,
+    action: &str,
+    input: Value,
+    cx: &mut TestAppContext,
+) -> mpsc::Receiver<Result<Value, String>> {
     let (reply, rx) = mpsc::channel();
     let call = mono::bridge::Call {
         session: s.session,
@@ -698,7 +710,6 @@ fn call(
             s.manager.update(cx, |m, cx| m.app_call(call, w, cx))
         })
         .unwrap();
-    cx.run_until_parked();
     rx
 }
 
@@ -780,6 +791,51 @@ fn claude_send_gate_uses_the_saved_account_that_will_submit(cx: &mut TestAppCont
         .unwrap()
         .unwrap();
     assert_eq!(retried["accepted"], true);
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let submitted_view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    let submitted_account = submitted_view.read_with(cx, |view, _| view.settings.account.id.clone());
+    assert_eq!(submitted_account, "saved-account");
+}
+
+#[gpui::test]
+fn deferred_mono_send_waits_for_stop_check_and_same_request_can_retry(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 0., cx);
+    let started = call(
+        &s,
+        "deferred-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"claude","prompt":"Question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    view.update(cx, |view, _| view.mono_unload_history_for_test());
+
+    let input = json!({"project":s.project,"sessionId":target,"prompt":"Send after restore"});
+    let pending = begin_call(&s, "deferred-retry", "sessions.send", input.clone(), cx);
+    assert!(pending.try_recv().is_err(), "reply waits for restored history");
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 95., cx);
+    cx.run_until_parked();
+    let denied = pending.try_recv().unwrap().unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    view.update(cx, |view, _| view.busy = true);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 30., cx);
+    let retried = call(&s, "deferred-retry", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(retried.contains("busy"), "same request ID was not cached: {retried}");
+    view.update(cx, |view, _| view.busy = false);
 }
 
 #[gpui::test]
