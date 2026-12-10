@@ -9,6 +9,74 @@ use crate::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub const CLAUDE_SLOW_DOWN_REMAINING_PERCENT: f64 = 20.0;
+pub const CLAUDE_STOP_REMAINING_PERCENT: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageGateAction {
+    Start,
+    Send,
+}
+
+/// A recent 5-hour Claude window is required to reject an app action.
+pub fn claude_usage_block(
+    kind: Kind,
+    action: UsageGateAction,
+    snapshot: Option<&crate::usage::Snapshot>,
+    now: i64,
+) -> Option<String> {
+    if kind != Kind::Claude {
+        return None;
+    }
+    let remaining = snapshot?
+        .windows
+        .iter()
+        .find(|window| window.minutes == 300)
+        .map(|window| {
+            if window.resets_at.is_some_and(|at| at <= now) {
+                100.0
+            } else {
+                100.0 - window.used_percent.clamp(0.0, 100.0)
+            }
+        })?;
+    let percent = if remaining.fract() == 0.0 {
+        format!("{remaining:.0}")
+    } else {
+        format!("{remaining:.1}")
+    };
+
+    if remaining <= CLAUDE_STOP_REMAINING_PERCENT {
+        return Some(format!(
+            "Claude usage at {percent}% remaining: stop, Claude starts and sends blocked"
+        ));
+    }
+    (action == UsageGateAction::Start && remaining <= CLAUDE_SLOW_DOWN_REMAINING_PERCENT)
+        .then(|| format!("Claude usage at {percent}% remaining: slow-down, new sessions blocked"))
+}
+
+/// Fetch through the native usage service. Fail open when the window is unknown.
+pub fn check_usage_gate(
+    kind: Kind,
+    action: UsageGateAction,
+    profile: &crate::accounts::Profile,
+) -> Result<(), String> {
+    if kind != Kind::Claude {
+        return Ok(());
+    }
+    let fetched = crate::usage::fetch_for(kind, profile, None);
+    check_usage_result(kind, action, fetched, crate::usage::now_ms())
+}
+
+fn check_usage_result(
+    kind: Kind,
+    action: UsageGateAction,
+    fetched: Result<crate::usage::Snapshot, crate::usage::FetchError>,
+    now: i64,
+) -> Result<(), String> {
+    let snapshot = fetched.ok();
+    claude_usage_block(kind, action, snapshot.as_ref(), now).map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests;
 

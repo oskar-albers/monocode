@@ -2,6 +2,108 @@ use super::*;
 use crate::{follow_up::State, notes::NoteUpsert};
 use std::path::Path;
 
+fn claude_usage(remaining: f64) -> crate::usage::Snapshot {
+    crate::usage::Snapshot {
+        windows: vec![crate::usage::Window {
+            used_percent: 100.0 - remaining,
+            minutes: 300,
+            resets_at: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn claude_usage_gate_allows_above_slow_down_threshold() {
+    let usage = claude_usage(20.1);
+    for action in [UsageGateAction::Start, UsageGateAction::Send] {
+        assert_eq!(
+            claude_usage_block(Kind::Claude, action, Some(&usage), 0),
+            None
+        );
+    }
+}
+
+#[test]
+fn claude_usage_gate_blocks_new_sessions_at_slow_down() {
+    for remaining in [20.0, 10.1] {
+        let usage = claude_usage(remaining);
+        let percent = if remaining == 20.0 { "20" } else { "10.1" };
+        assert_eq!(
+            claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&usage), 0).unwrap(),
+            format!("Claude usage at {percent}% remaining: slow-down, new sessions blocked")
+        );
+        assert_eq!(
+            claude_usage_block(Kind::Claude, UsageGateAction::Send, Some(&usage), 0),
+            None
+        );
+    }
+}
+
+#[test]
+fn claude_usage_gate_blocks_starts_and_sends_at_stop() {
+    for remaining in [10.0, 0.0] {
+        let usage = claude_usage(remaining);
+        let percent = if remaining == 0.0 { "0" } else { "10" };
+        let expected =
+            format!("Claude usage at {percent}% remaining: stop, Claude starts and sends blocked");
+        for action in [UsageGateAction::Start, UsageGateAction::Send] {
+            assert_eq!(
+                claude_usage_block(Kind::Claude, action, Some(&usage), 0),
+                Some(expected.clone())
+            );
+        }
+    }
+}
+
+#[test]
+fn claude_usage_gate_ignores_other_harnesses_and_unknown_usage() {
+    let exhausted = claude_usage(0.0);
+    assert_eq!(
+        claude_usage_block(Kind::Codex, UsageGateAction::Start, Some(&exhausted), 0),
+        None
+    );
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Send, None, 0),
+        None
+    );
+    assert_eq!(
+        check_usage_result(
+            Kind::Claude,
+            UsageGateAction::Start,
+            Err(crate::usage::FetchError {
+                message: "Usage unavailable".into(),
+                unavailable: true,
+            }),
+            0,
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn claude_usage_gate_uses_only_the_five_hour_window_and_honors_reset() {
+    let weekly_only = crate::usage::Snapshot {
+        windows: vec![crate::usage::Window {
+            used_percent: 100.0,
+            minutes: 10_080,
+            resets_at: None,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&weekly_only), 0),
+        None
+    );
+
+    let mut reset = claude_usage(0.0);
+    reset.windows[0].resets_at = Some(1);
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&reset), 2),
+        None
+    );
+}
+
 fn model() -> Model {
     Model {
         id: "test-model".into(),

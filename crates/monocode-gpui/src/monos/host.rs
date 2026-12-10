@@ -247,6 +247,16 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.app_call_ready_with_usage(call, mono, false, window, cx);
+    }
+    fn app_call_ready_with_usage(
+        &mut self,
+        call: Call,
+        mono: Mono,
+        _usage_checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !call.input.is_object() {
             self.finish_call(call, Err("Input must be a JSON object".into()), cx);
             return;
@@ -282,6 +292,74 @@ impl Monos {
             .get(&mono.id)
             .or_else(|| self.running.get(&call.session).map(|r| &r.view))
             .cloned();
+        // GPUI tests use real account fixtures and must not make live quota
+        // requests; the gate's decision bands are covered in monocode-core.
+        #[cfg(not(test))]
+        if !_usage_checked {
+            let gate = match action.as_str() {
+                "sessions.start" => {
+                    let provider = input["harness"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
+                        .unwrap_or_else(|| "codex".into());
+                    Kind::parse(&provider).and_then(|kind| {
+                        (kind == Kind::Claude).then(|| {
+                            let source_provider =
+                                source.as_ref().map(|v| v.read(cx).summary.provider.clone());
+                            let profile = if source_provider.as_deref() == Some(kind.id()) {
+                                source
+                                    .as_ref()
+                                    .map(|v| v.read(cx).settings.account.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                crate::accounts::get(cx)
+                                    .map(|center| center.read(cx).selected(kind, &project))
+                                    .unwrap_or_default()
+                            };
+                            (kind, app::UsageGateAction::Start, profile)
+                        })
+                    })
+                }
+                "sessions.send" => id(&input, "sessionId")
+                    .ok()
+                    .and_then(|session| {
+                        self.owner.upgrade().and_then(|owner| {
+                            owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
+                        })
+                    })
+                    .filter(|view| {
+                        monocode_core::files::path_key(&view.read(cx).summary.cwd)
+                            == monocode_core::files::path_key(&project)
+                    })
+                    .and_then(|view| {
+                        let session = view.read(cx);
+                        (session.summary.provider == Kind::Claude.id()).then(|| {
+                            (
+                                Kind::Claude,
+                                app::UsageGateAction::Send,
+                                session.settings.account.clone(),
+                            )
+                        })
+                    }),
+                _ => None,
+            };
+            if let Some((kind, operation, profile)) = gate {
+                let work = cx
+                    .background_executor()
+                    .spawn(async move { app::check_usage_gate(kind, operation, &profile) });
+                let mono = mono.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => this.app_call_ready_with_usage(call, mono, true, window, cx),
+                        Err(error) => this.finish_call(call, Err(error), cx),
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         let result = match action.as_str() {
             "models.list" => {
                 let profiles = Kind::ALL

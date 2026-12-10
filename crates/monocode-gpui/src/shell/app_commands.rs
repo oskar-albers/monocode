@@ -313,6 +313,15 @@ impl Shell {
         self.persist(cx);
     }
     fn dispatch_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_app_call_with_usage(call, false, window, cx);
+    }
+    fn dispatch_app_call_with_usage(
+        &mut self,
+        call: Call,
+        _usage_checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Err(error) = self.authorize_app_call(&call, cx) {
             self.finish_app_call(call, Err(error), cx);
             return;
@@ -323,6 +332,57 @@ impl Shell {
         let inherited = caller.settings.clone();
         let input = call.input.clone();
         let action = call.action.clone();
+        // GPUI tests use real account fixtures and must not make live quota
+        // requests; the gate's decision bands are covered in monocode-core.
+        #[cfg(not(test))]
+        if !_usage_checked {
+            let gate = match action.as_str() {
+                "sessions.start" => Kind::parse(input["harness"].as_str().unwrap_or(&provider))
+                    .and_then(|kind| {
+                        (kind == Kind::Claude).then(|| {
+                            let profile = if kind.id() == provider {
+                                inherited.account.clone()
+                            } else {
+                                crate::accounts::get(cx)
+                                    .map(|center| center.read(cx).selected(kind, &project))
+                                    .unwrap_or_default()
+                            };
+                            (kind, app::UsageGateAction::Start, profile)
+                        })
+                    }),
+                "sessions.send" => self
+                    .app_target(&input, call.session, &project, true, cx)
+                    .ok()
+                    .and_then(|id| self.ensure_session(id, cx))
+                    .and_then(|view| {
+                        let session = view.read(cx);
+                        Kind::parse(&session.summary.provider)
+                            .filter(|kind| *kind == Kind::Claude)
+                            .map(|kind| {
+                                (
+                                    kind,
+                                    app::UsageGateAction::Send,
+                                    session.settings.account.clone(),
+                                )
+                            })
+                    }),
+                _ => None,
+            };
+            if let Some((kind, operation, profile)) = gate {
+                let work = cx
+                    .background_executor()
+                    .spawn(async move { app::check_usage_gate(kind, operation, &profile) });
+                cx.spawn(async move |this, cx| {
+                    let result = work.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(()) => this.dispatch_app_call_with_usage(call, true, window, cx),
+                        Err(error) => this.finish_app_call(call, Err(error), cx),
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
         let result: Result<Value, String> = match action.as_str() {
             "sessions.list" => Ok(
                 json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
