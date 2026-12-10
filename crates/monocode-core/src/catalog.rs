@@ -398,23 +398,31 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
     if let Some(model) = current.and_then(|id| {
-        available.iter().find_map(|model| {
-            if !model_matches_id(kind, model, id) {
-                return None;
-            }
-            let normalized = crate::store::native_model(id, kind.id());
-            let normalized = model
+        let exact_id = available.iter().find(|model| model.id == id);
+        let exact_alias = available
+            .iter()
+            .find(|model| model.alias_target.as_deref() == Some(id));
+        let model = exact_id.or(exact_alias).or_else(|| {
+            available
+                .iter()
+                .find(|model| model_matches_id(kind, model, id))
+        })?;
+        let normalized = catalog_model_id(kind, id);
+        let resolved = if model.id == id {
+            model.id.clone()
+        } else {
+            model
                 .alias_target
                 .as_deref()
                 .filter(|target| {
-                    normalized.as_deref().is_some_and(|id| {
-                        crate::store::native_model(target, kind.id()).as_deref() == Some(id)
-                    })
+                    normalized
+                        .as_deref()
+                        .is_some_and(|id| catalog_model_id(kind, target).as_deref() == Some(id))
                 })
                 .map(str::to_owned)
-                .unwrap_or_else(|| model.id.clone());
-            Some(preserve_context(kind, id, normalized))
-        })
+                .unwrap_or_else(|| model.id.clone())
+        };
+        Some(preserve_context(kind, id, resolved))
     }) {
         return Some(model);
     }
@@ -428,9 +436,7 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
     if current.is_some_and(|id| known_foreign_model(kind, id)) {
         return None;
     }
-    current.and_then(|id| {
-        crate::store::native_model(id, kind.id()).map(|model| preserve_context(kind, id, model))
-    })
+    current.and_then(|id| catalog_model_id(kind, id).map(|model| preserve_context(kind, id, model)))
 }
 
 fn preserve_context(kind: Kind, current: &str, model: String) -> String {
@@ -441,15 +447,28 @@ fn preserve_context(kind: Kind, current: &str, model: String) -> String {
     }
 }
 
+fn catalog_model_id(kind: Kind, id: &str) -> Option<String> {
+    let (base, suffix) = id
+        .split_once('[')
+        .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
+    let normalized = crate::store::native_model(base, kind.id())?;
+    match suffix {
+        Some(suffix) if kind != Kind::Claude || !suffix.eq_ignore_ascii_case("1m]") => {
+            Some(format!("{normalized}[{suffix}"))
+        }
+        _ => Some(normalized),
+    }
+}
+
 pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
-    let normalized = crate::store::native_model(id, kind.id());
+    let normalized = catalog_model_id(kind, id);
     std::iter::once(model.id.as_str())
         .chain(model.alias_target.as_deref())
         .any(|candidate| {
             candidate == id
-                || normalized.as_deref().is_some_and(|id| {
-                    crate::store::native_model(candidate, kind.id()).as_deref() == Some(id)
-                })
+                || normalized
+                    .as_deref()
+                    .is_some_and(|id| catalog_model_id(kind, candidate).as_deref() == Some(id))
         })
 }
 
@@ -463,8 +482,8 @@ pub fn same_model_id(
         (None, None) => true,
         (Some(left), Some(right)) if left == right => true,
         (Some(left), Some(right)) => {
-            let left_native = crate::store::native_model(left, kind.id());
-            let right_native = crate::store::native_model(right, kind.id());
+            let left_native = catalog_model_id(kind, left);
+            let right_native = catalog_model_id(kind, right);
             if left_native.is_some() && left_native == right_native {
                 return true;
             }
@@ -1041,6 +1060,16 @@ mod tests {
         let preview = model("custom[preview]", "Custom preview");
         assert_eq!(
             run_model(Kind::Claude, Some("custom[preview]"), &[preview]),
+            Some("custom[preview]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_prefers_an_exact_bracketed_id_before_context_normalization() {
+        let base = model("custom", "Custom");
+        let preview = model("custom[preview]", "Custom preview");
+        assert_eq!(
+            run_model(Kind::Claude, Some("custom[preview]"), &[base, preview]),
             Some("custom[preview]".into())
         );
     }
