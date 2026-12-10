@@ -131,14 +131,19 @@ fn operator_launch_preserves_a_concrete_id_advertised_as_an_alias_target() {
         "claude",
         Settings {
             model: Some("claude:opus-5-5".into()),
+            model_settings: [("context".into(), "1m".into())].into_iter().collect(),
             ..Default::default()
         },
         Kind::Claude,
         &[alias],
     )
     .unwrap();
-    assert_eq!(settings.model.as_deref(), Some("claude:opus-5-5"));
+    assert_eq!(settings.model.as_deref(), Some("claude-opus-5-5"));
     assert_eq!(settings.effort.as_deref(), Some("high"));
+    assert_eq!(
+        settings.model_settings.get("context").map(String::as_str),
+        Some("1m")
+    );
 }
 
 #[test]
@@ -154,6 +159,30 @@ fn inherited_models_require_catalog_discovery_before_launch() {
         &json!({"prompt":"Continue"}),
         &Settings::default()
     ));
+}
+
+#[test]
+fn inherited_saved_model_survives_catalog_discovery_failure() {
+    let input = json!({"prompt":"Continue"});
+    let saved = Settings {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let models = launch_models_after_discovery(&input, Err("offline".into()), None).unwrap();
+    assert!(models.is_empty());
+    let launched = launch_settings(&input, "claude", saved, Kind::Claude, &models).unwrap();
+    assert_eq!(launched.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(launched.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn explicit_model_still_requires_successful_catalog_discovery() {
+    let input = json!({"prompt":"Continue", "model":"claude-opus-5-5"});
+    assert_eq!(
+        launch_models_after_discovery(&input, Err("offline".into()), None).unwrap_err(),
+        "offline"
+    );
 }
 
 #[test]

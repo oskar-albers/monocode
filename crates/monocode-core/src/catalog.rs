@@ -397,12 +397,25 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// it. A model from another known harness is cleared when discovery is
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
-    if let Some(model) = current.filter(|id| {
-        available
-            .iter()
-            .any(|m| model_matches_id(kind, m, id))
+    if let Some(model) = current.and_then(|id| {
+        available.iter().find_map(|model| {
+            if !model_matches_id(kind, model, id) {
+                return None;
+            }
+            let normalized = crate::store::native_model(id, kind.id());
+            model
+                .alias_target
+                .as_deref()
+                .filter(|target| {
+                    normalized.as_deref().is_some_and(|id| {
+                        crate::store::native_model(target, kind.id()).as_deref() == Some(id)
+                    })
+                })
+                .map(str::to_owned)
+                .or_else(|| Some(model.id.clone()))
+        })
     }) {
-        return Some(model.to_owned());
+        return Some(model);
     }
     if let Some(model) = available
         .iter()
@@ -414,7 +427,7 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
     if current.is_some_and(|id| known_foreign_model(kind, id)) {
         return None;
     }
-    current.map(str::to_owned)
+    current.and_then(|id| crate::store::native_model(id, kind.id()))
 }
 
 pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
@@ -427,6 +440,29 @@ pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
                     crate::store::native_model(candidate, kind.id()).as_deref() == Some(id)
                 })
         })
+}
+
+pub fn same_model_id(
+    kind: Kind,
+    left: Option<&str>,
+    right: Option<&str>,
+    available: &[Model],
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) if left == right => true,
+        (Some(left), Some(right)) => {
+            let left_native = crate::store::native_model(left, kind.id());
+            let right_native = crate::store::native_model(right, kind.id());
+            if left_native.is_some() && left_native == right_native {
+                return true;
+            }
+            available.iter().any(|model| {
+                model_matches_id(kind, model, left) && model_matches_id(kind, model, right)
+            })
+        }
+        _ => false,
+    }
 }
 
 fn known_foreign_model(kind: Kind, id: &str) -> bool {
@@ -966,8 +1002,13 @@ mod tests {
             alias_target: Some("claude-opus-5-5".into()),
             ..model("opus", "Opus")
         };
+        let aliases = [alias];
         assert_eq!(
-            run_model(Kind::Claude, Some("claude-opus-5-5"), &[alias]),
+            run_model(Kind::Claude, Some("claude-opus-5-5"), &aliases),
+            Some("claude-opus-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5"), &aliases),
             Some("claude-opus-5-5".into())
         );
     }

@@ -2243,6 +2243,34 @@ mod process_tests {
         (tmp, request)
     }
     #[test]
+    fn qualified_claude_alias_is_normalized_in_provider_argv() {
+        let script = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$CAPTURE_ARGS\"\nprintf '%s\\n' '{\"type\":\"control_response\",\"response\":{\"request_id\":\"native-init\"}}'\nIFS= read -r prompt\nprintf '%s\\n' '{\"type\":\"result\",\"num_turns\":1,\"result\":\"done\"}'\n";
+        let (tmp, mut request) = fixture(script);
+        request.kind = Kind::Claude;
+        let alias = crate::catalog::Model {
+            id: "opus".into(),
+            name: "Opus".into(),
+            alias_target: Some("claude-opus-5-5".into()),
+            efforts: vec!["low".into(), "high".into()],
+            default_effort: Some("low".into()),
+            fast: true,
+            thinking: false,
+            default: false,
+            tiers: Vec::new(),
+            controls: Vec::new(),
+        };
+        request.model = crate::catalog::run_model(Kind::Claude, Some("claude:opus-5-5"), &[alias]);
+        request.settings.environment.insert(
+            "CAPTURE_ARGS".into(),
+            tmp.path().join("args").to_string_lossy().into_owned(),
+        );
+        run(request, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap();
+        let args = std::fs::read_to_string(tmp.path().join("args")).unwrap();
+        let args: Vec<_> = args.lines().collect();
+        let model_arg = args.iter().position(|arg| *arg == "--model").unwrap();
+        assert_eq!(args[model_arg + 1], "claude-opus-5-5");
+    }
+    #[test]
     fn cancellation_reaps_child_and_descendant_promptly() {
         for kind in Kind::ALL {
             let (_tmp, mut request) =

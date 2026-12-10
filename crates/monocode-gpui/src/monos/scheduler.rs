@@ -1545,7 +1545,12 @@ impl Monos {
                         inherited.model.as_deref(),
                         &models,
                     );
-                    if inherited.model != model {
+                    if !monocode_core::catalog::same_model_id(
+                        kind,
+                        inherited.model.as_deref(),
+                        model.as_deref(),
+                        &models,
+                    ) {
                         inherited.effort = None;
                         inherited.model_settings.clear();
                         inherited.fast = false;

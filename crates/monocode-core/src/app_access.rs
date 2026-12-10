@@ -161,6 +161,26 @@ pub fn launch_needs_model_catalog(input: &Value, settings: &Settings) -> bool {
         || settings.model.is_some()
 }
 
+/// Inherited settings may use the last cached catalog when account discovery is
+/// unavailable. Explicit model controls still require a fresh successful lookup.
+pub fn launch_models_after_discovery(
+    input: &Value,
+    discovered: Result<Vec<Model>, String>,
+    cached: Option<Vec<Model>>,
+) -> Result<Vec<Model>, String> {
+    match discovered {
+        Ok(models) => Ok(models),
+        Err(_error)
+            if input.get("model").is_none()
+                && input.get("modelSettings").is_none()
+                && input.get("effort").is_none() =>
+        {
+            Ok(cached.unwrap_or_default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Account choice is supplied by the caller; transports and credentials are never
 /// inherited from a Mono or an Operator grant into its child.
 pub fn launch_settings(
@@ -190,34 +210,36 @@ pub fn launch_settings(
         settings.model = Some(model);
     }
     if input.get("model").is_some()
-        && !models
-            .iter()
-            .any(|m| {
-                settings
-                    .model
-                    .as_deref()
-                    .is_some_and(|id| crate::catalog::model_matches_id(kind, m, id))
-            })
+        && !models.iter().any(|m| {
+            settings
+                .model
+                .as_deref()
+                .is_some_and(|id| crate::catalog::model_matches_id(kind, m, id))
+        })
     {
         return Err("Unknown model; run models.list for exact model IDs".into());
     }
     let inherited_model = settings.model.clone();
     settings.model = crate::catalog::run_model(kind, settings.model.as_deref(), models);
-    if !has_requested_model && inherited_model != settings.model {
+    if !has_requested_model
+        && !crate::catalog::same_model_id(
+            kind,
+            inherited_model.as_deref(),
+            settings.model.as_deref(),
+            models,
+        )
+    {
         settings.effort = None;
         settings.model_settings.clear();
         settings.fast = false;
         settings.thinking = None;
         settings.service_tier = None;
     }
-    let selected = settings
-        .model
-        .as_deref()
-        .and_then(|id| {
-            models
-                .iter()
-                .find(|m| crate::catalog::model_matches_id(kind, m, id))
-        });
+    let selected = settings.model.as_deref().and_then(|id| {
+        models
+            .iter()
+            .find(|m| crate::catalog::model_matches_id(kind, m, id))
+    });
     let mut values: HashMap<String, String> = input
         .get("modelSettings")
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| e.to_string()))
