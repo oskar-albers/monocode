@@ -5,7 +5,7 @@ use monocode_core::mono::heartbeat;
 use monocode_core::time::now_ms;
 
 enum Claimed {
-    Habit(Box<Habit>),
+    Habit(Box<Habit>, bool),
     Heartbeat(String),
 }
 /// What a worker needs to decide whether a Mono's heartbeat is due.
@@ -96,7 +96,10 @@ fn prepare_heartbeat(
         (rows, sessions, notes)
     };
     let since = state.last_run_at;
-    heartbeat::update(root, &mono.id, |s| s.last_run_at = now)?;
+    heartbeat::update(root, &mono.id, |s| {
+        s.last_run_at = now;
+        s.last_error = None;
+    })?;
     let inbox = heartbeat::changed_inbox(&inbox(store, mono), &mono.projects, since, now);
     let files = mono::load_files(root, mono)?;
     let standing = files
@@ -1264,13 +1267,15 @@ impl Monos {
         let id = id.to_string();
         if let Some(h) = self.habits.iter_mut().find(|h| h.id == id) {
             h.run_requested = true;
+            h.app_run_requested = false;
         }
         let work = cx.background_executor().spawn(async move {
             habits::update(&root, &target, |all| {
-                all.iter_mut()
+                let habit = all.iter_mut()
                     .find(|h| h.id == id)
-                    .ok_or("Habit not found")?
-                    .run_requested = true;
+                    .ok_or("Habit not found")?;
+                habit.run_requested = true;
+                habit.app_run_requested = false;
                 Ok(())
             })
         });
@@ -1448,16 +1453,17 @@ impl Monos {
                     }
                     if let Some(h) = all.iter_mut().find(|h| h.due(now)) {
                         h.running_since = Some(now);
-                        let manual = std::mem::take(&mut h.run_requested);
+                        let origin = h.take_run_origin();
+                        let manual = origin != habits::RunOrigin::Scheduled;
                         if !manual || h.next_run_at <= now {
                             h.next_run_at = h.schedule.next(now)?;
                         }
-                        return Ok(Some(h.clone()));
+                        return Ok(Some((h.clone(), origin.quota_gated())));
                     }
                     Ok(None)
                 })?;
-                if let Some(h) = claimed {
-                    return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h)))));
+                if let Some((h, gate)) = claimed {
+                    return Ok::<_, String>(Some((id, Claimed::Habit(Box::new(h), gate))));
                 }
             }
             for beat in beats {
@@ -1472,7 +1478,7 @@ impl Monos {
             let _ = this.update(cx, |this, cx| {
                 this.scheduling = false;
                 match result {
-                    Ok(Some((id, Claimed::Habit(habit)))) => this.start_habit(&id, *habit, cx),
+                    Ok(Some((id, Claimed::Habit(habit, gate)))) => this.start_habit(&id, *habit, gate, cx),
                     Ok(Some((id, Claimed::Heartbeat(text)))) => this.start_heartbeat(&id, text, cx),
                     Ok(None) => (),
                     Err(e) => {
@@ -1484,12 +1490,12 @@ impl Monos {
         })
         .detach();
     }
-    fn start_habit(&mut self, id: &str, habit: Habit, cx: &mut Context<Self>) {
+    fn start_habit(&mut self, id: &str, habit: Habit, gate: bool, cx: &mut Context<Self>) {
         let text = format!(
             "[Scheduled habit: {}]\n{}\n\nDo this scheduled work independently. Return a concise report; if nothing requires attention, reply exactly NOTHING_TO_REPORT. Any session you start belongs to this habit. Do not change the habit unless asked.",
             habit.name, habit.instructions
         );
-        self.start_run(id, habit.id, habit.name, text, false, cx);
+        self.start_run(id, habit.id, habit.name, text, false, gate, cx);
     }
     pub(super) fn start_heartbeat(&mut self, id: &str, text: String, cx: &mut Context<Self>) {
         self.start_run(
@@ -1497,6 +1503,7 @@ impl Monos {
             heartbeat::RUN_ID.into(),
             "Heartbeat".into(),
             text,
+            true,
             true,
             cx,
         );
@@ -1510,23 +1517,59 @@ impl Monos {
         name: String,
         text: String,
         triage: bool,
+        gate: bool,
         cx: &mut Context<Self>,
     ) {
-        self.active_run = Some(-1);
         let Some(mono) = self.roster.get(id).cloned() else {
             return;
         };
         self.ensure_chat(id, cx);
-        let mut inherited = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).settings.clone())
+        let chat = self.chats.get(id).cloned();
+        let mut inherited = chat
+            .as_ref()
+            .map(|view| view.read(cx).settings.clone())
             .unwrap_or_default();
-        let provider = self
-            .chats
-            .get(id)
-            .map(|v| v.read(cx).summary.provider.clone())
+        if let Some(resolved) = chat
+            .as_ref()
+            .and_then(|view| view.read(cx).app_action_settings(cx).ok())
+        {
+            inherited.account = resolved.account;
+        }
+        let provider = chat.as_ref().map(|v| v.read(cx).summary.provider.clone())
             .unwrap_or_else(|| "codex".into());
+        if gate && provider == Kind::Claude.id()
+            && let Some(error) = crate::accounts::get(cx).and_then(|center| center.read(cx)
+                .usage_gate_error(Kind::Claude, &inherited.account.id,
+                    monocode_core::app_access::UsageGateAction::Coordination,
+                    monocode_core::usage::now_ms()))
+        {
+            let root = self.root.clone();
+            let run_id_for_record = run_id.clone();
+            let mono_id = id.to_string();
+            let error_for_record = error.clone();
+            if run_id == heartbeat::RUN_ID {
+                let heartbeat_id = mono_id.clone();
+                self.file_work(mono_id, move || {
+                    heartbeat::update(&root, &heartbeat_id, |state| state.last_error = Some(error_for_record.clone()))
+                }, cx);
+            } else {
+                let at = now_ms();
+                let habit_id = mono_id.clone();
+                self.file_work(mono_id, move || {
+                    habits::update(&root, &habit_id, |all| {
+                        if let Some(habit) = all.iter_mut().find(|habit| habit.id == run_id_for_record) {
+                            habit.finish(Run { at, duration_ms: 0, outcome: "skipped".into(),
+                                report: None, error: Some(error_for_record.clone()) })?;
+                        }
+                        Ok(())
+                    })
+                }, cx);
+            }
+            self.error = Some(error);
+            self.changed(cx);
+            return;
+        }
+        self.active_run = Some(-1);
         let store = self.store.clone();
         let target = id.to_string();
         let work = cx.background_executor().spawn(async move {
@@ -1640,6 +1683,25 @@ impl Monos {
             }
         }) {
             let view = self.running[&session].view.clone();
+            let provider = view.read(cx).summary.provider.clone();
+            let settings = view.read(cx).app_action_settings(cx).ok();
+            if provider == Kind::Claude.id()
+                && let Some(error) = settings.and_then(|settings| crate::accounts::get(cx)
+                    .and_then(|center| center.read(cx).usage_gate_error(
+                        Kind::Claude,
+                        &settings.account.id,
+                        monocode_core::app_access::UsageGateAction::Send,
+                        monocode_core::usage::now_ms(),
+                    )))
+            {
+                if let Some(run) = self.running.get_mut(&session) {
+                    run.mailbox.clear();
+                    run.failure = Some(error.clone());
+                }
+                self.error = Some(error);
+                self.habit_changed(session, cx);
+                return;
+            }
             let message = Message {
                 id: mono::new_id(),
                 text,

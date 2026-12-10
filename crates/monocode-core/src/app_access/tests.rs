@@ -16,7 +16,11 @@ fn claude_usage(remaining: f64) -> crate::usage::Snapshot {
 #[test]
 fn claude_usage_gate_allows_above_slow_down_threshold() {
     let usage = claude_usage(20.1);
-    for action in [UsageGateAction::Start, UsageGateAction::Send] {
+    for action in [
+        UsageGateAction::Start,
+        UsageGateAction::Send,
+        UsageGateAction::Coordination,
+    ] {
         assert_eq!(
             claude_usage_block(Kind::Claude, action, Some(&usage), 0),
             None
@@ -37,6 +41,15 @@ fn claude_usage_gate_blocks_new_sessions_at_slow_down() {
             claude_usage_block(Kind::Claude, UsageGateAction::Send, Some(&usage), 0),
             None
         );
+        assert_eq!(
+            claude_usage_block(
+                Kind::Claude,
+                UsageGateAction::Coordination,
+                Some(&usage),
+                0
+            ),
+            None
+        );
     }
 }
 
@@ -53,6 +66,15 @@ fn claude_usage_gate_blocks_starts_and_sends_at_stop() {
                 Some(expected.clone())
             );
         }
+        assert_eq!(
+            claude_usage_block(
+                Kind::Claude,
+                UsageGateAction::Coordination,
+                Some(&usage),
+                0
+            ),
+            Some(format!("Claude usage at {percent}% remaining: stop, scheduled Claude runs and mailbox sends blocked"))
+        );
     }
 }
 
@@ -67,18 +89,8 @@ fn claude_usage_gate_ignores_other_harnesses_and_unknown_usage() {
         claude_usage_block(Kind::Claude, UsageGateAction::Send, None, 0),
         None
     );
-    assert_eq!(
-        check_usage_result(
-            Kind::Claude,
-            UsageGateAction::Start,
-            Err(crate::usage::FetchError {
-                message: "Usage unavailable".into(),
-                unavailable: true,
-            }),
-            0,
-        ),
-        Ok(())
-    );
+    // Unknown or unavailable cache entries are represented by `None` and fail open.
+    assert_eq!(claude_usage_block(Kind::Claude, UsageGateAction::Start, None, 0), None);
 }
 
 #[test]

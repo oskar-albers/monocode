@@ -31,6 +31,31 @@ pub(crate) struct QueueChanged {
 impl EventEmitter<QueueChanged> for Conversation {}
 impl EventEmitter<Submitted> for Conversation {}
 impl Conversation {
+    /// Match the settings `load` will install before an app action submits to
+    /// this session, even when its conversation entity has not finished loading.
+    pub(crate) fn app_action_settings(&self, cx: &App) -> Result<Settings, String> {
+        let mut settings = self.settings.clone();
+        if let Some(mut saved) = locked(&self.store)?.agent_settings(self.summary.id)?
+            && saved.revision >= settings.revision
+        {
+            if !self.summary.has_messages
+                && saved.revision == 0
+                && saved.account.id == monocode_core::accounts::DEFAULT
+            {
+                saved.account = crate::accounts::get(cx)
+                    .map(|center| {
+                        center.read(cx).selected(
+                            Kind::from_id(&self.summary.provider),
+                            &self.summary.cwd,
+                        )
+                    })
+                    .unwrap_or_default();
+            }
+            settings = saved;
+        }
+        Ok(settings)
+    }
+
     #[cfg(test)]
     pub(crate) fn queue_test_focus(&self, id: &str, index: usize) -> gpui::FocusHandle {
         self.mono_ui.queue_focus[id].0[index].clone()

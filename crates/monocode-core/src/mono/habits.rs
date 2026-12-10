@@ -122,10 +122,25 @@ pub struct Habit {
     pub runs: Vec<Run>,
     #[serde(default)]
     pub run_requested: bool,
+    /// True only when the request came through the Mono app API. UI runs are
+    /// deliberately exempt from the harness quota policy.
+    #[serde(default)]
+    pub app_run_requested: bool,
     #[serde(default)]
     pub running_since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_card: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOrigin {
+    Scheduled,
+    ManualUi,
+    AppApi,
+}
+impl RunOrigin {
+    pub fn quota_gated(self) -> bool {
+        self != Self::ManualUi
+    }
 }
 fn yes() -> bool {
     true
@@ -168,6 +183,7 @@ impl Habit {
             last_error: None,
             runs: Vec::new(),
             run_requested: false,
+            app_run_requested: false,
             running_since: None,
             from_card: None,
         })
@@ -176,6 +192,17 @@ impl Habit {
         self.running_since.is_none()
             && (self.run_requested
                 || self.enabled && self.next_run_at <= now && now - self.next_run_at <= GRACE_MS)
+    }
+    pub fn take_run_origin(&mut self) -> RunOrigin {
+        let manual = std::mem::take(&mut self.run_requested);
+        let app_api = std::mem::take(&mut self.app_run_requested);
+        if app_api {
+            RunOrigin::AppApi
+        } else if manual {
+            RunOrigin::ManualUi
+        } else {
+            RunOrigin::Scheduled
+        }
     }
     pub fn finish(&mut self, run: Run) -> Result<(), String> {
         self.last_run_at = Some(run.at);
@@ -209,7 +236,7 @@ fn parse(text: Option<&str>) -> Result<Vec<Habit>, String> {
                     .flatten()
                     .filter_map(|run| serde_json::from_value::<Run>(run.clone()).ok())
                     .filter(|run| {
-                        ["posted", "quiet", "failed", "interrupted"].contains(&run.outcome.as_str())
+                        ["posted", "quiet", "failed", "interrupted", "skipped"].contains(&run.outcome.as_str())
                     })
                     .take(20)
                     .collect();
@@ -263,6 +290,50 @@ pub fn report(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_and_scheduled_runs_are_gated_but_manual_ui_runs_are_exempt() {
+        let schedule = Schedule::default();
+        let mut habit = Habit::new("Digest".into(), "Check updates".into(), schedule, 0).unwrap();
+        assert!(RunOrigin::Scheduled.quota_gated());
+
+        habit.run_requested = true;
+        assert_eq!(habit.take_run_origin(), RunOrigin::ManualUi);
+        assert!(!RunOrigin::ManualUi.quota_gated());
+
+        habit.run_requested = true;
+        habit.app_run_requested = true;
+        let origin = habit.take_run_origin();
+        assert_eq!(origin, RunOrigin::AppApi);
+        assert!(origin.quota_gated());
+        assert!(!habit.run_requested && !habit.app_run_requested);
+    }
+
+    #[test]
+    fn skipped_habit_is_recorded_and_not_due_again_in_a_hot_loop() {
+        let now = 1_000_000;
+        let mut habit = Habit::new(
+            "Digest".into(),
+            "Check updates".into(),
+            Schedule::default(),
+            now,
+        )
+        .unwrap();
+        habit.running_since = Some(now);
+        let next_run_at = habit.next_run_at;
+        habit.finish(Run {
+            at: now,
+            duration_ms: 0,
+            outcome: "skipped".into(),
+            report: None,
+            error: Some("Claude usage at 9% remaining: stop".into()),
+        })
+        .unwrap();
+        assert_eq!(habit.last_outcome.as_deref(), Some("skipped"));
+        assert_eq!(habit.last_error.as_deref(), Some("Claude usage at 9% remaining: stop"));
+        assert_eq!(habit.next_run_at, next_run_at);
+        assert!(!habit.due(now));
+    }
 
     #[test]
     fn desktop_habit_optional_timestamps_and_partial_history_remain_editable() {

@@ -28,6 +28,8 @@ pub struct State {
     pub recent: Vec<String>,
     /// Model runs in a row that found nothing; the interval backs off.
     pub quiet_streak: u32,
+    /// Why the last heartbeat was skipped, when a policy blocked it.
+    pub last_error: Option<String>,
 }
 pub fn load(root: &Path, id: &str) -> Result<State, String> {
     let file = files::read(root, id, None, "heartbeat.json")?;

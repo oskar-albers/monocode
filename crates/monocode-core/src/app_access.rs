@@ -16,9 +16,10 @@ pub const CLAUDE_STOP_REMAINING_PERCENT: f64 = 10.0;
 pub enum UsageGateAction {
     Start,
     Send,
+    Coordination,
 }
 
-/// A recent 5-hour Claude window is required to reject an app action.
+/// Apply the native Claude usage policy to an already available snapshot.
 pub fn claude_usage_block(
     kind: Kind,
     action: UsageGateAction,
@@ -46,35 +47,17 @@ pub fn claude_usage_block(
     };
 
     if remaining <= CLAUDE_STOP_REMAINING_PERCENT {
-        return Some(format!(
-            "Claude usage at {percent}% remaining: stop, Claude starts and sends blocked"
-        ));
+        return Some(match action {
+            UsageGateAction::Coordination => format!(
+                "Claude usage at {percent}% remaining: stop, scheduled Claude runs and mailbox sends blocked"
+            ),
+            UsageGateAction::Start | UsageGateAction::Send => format!(
+                "Claude usage at {percent}% remaining: stop, Claude starts and sends blocked"
+            ),
+        });
     }
     (action == UsageGateAction::Start && remaining <= CLAUDE_SLOW_DOWN_REMAINING_PERCENT)
         .then(|| format!("Claude usage at {percent}% remaining: slow-down, new sessions blocked"))
-}
-
-/// Fetch through the native usage service. Fail open when the window is unknown.
-pub fn check_usage_gate(
-    kind: Kind,
-    action: UsageGateAction,
-    profile: &crate::accounts::Profile,
-) -> Result<(), String> {
-    if kind != Kind::Claude {
-        return Ok(());
-    }
-    let fetched = crate::usage::fetch_for(kind, profile, None);
-    check_usage_result(kind, action, fetched, crate::usage::now_ms())
-}
-
-fn check_usage_result(
-    kind: Kind,
-    action: UsageGateAction,
-    fetched: Result<crate::usage::Snapshot, crate::usage::FetchError>,
-    now: i64,
-) -> Result<(), String> {
-    let snapshot = fetched.ok();
-    claude_usage_block(kind, action, snapshot.as_ref(), now).map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

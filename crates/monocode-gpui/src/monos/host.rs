@@ -58,6 +58,14 @@ impl Monos {
     fn finish_call(&mut self, call: Call, result: Result<Value, String>, cx: &mut Context<Self>) {
         let key = (call.session, call.request_id.clone());
         self.app_pending.remove(&key);
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.starts_with("Claude usage at "))
+        {
+            let _ = call.reply.send(result);
+            return;
+        }
         if self.app_results.len() > 1024
             && let Some(key) = self.app_results.keys().next().cloned()
         {
@@ -247,16 +255,18 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.app_call_ready_with_usage(call, mono, false, window, cx);
-    }
-    fn app_call_ready_with_usage(
-        &mut self,
-        call: Call,
-        mono: Mono,
-        _usage_checked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+        let current = match self.app_caller(&call) {
+            Ok(current) if current.id == mono.id => current,
+            Ok(_) => {
+                self.finish_call(call, Err("This Mono no longer owns this app capability".into()), cx);
+                return;
+            }
+            Err(error) => {
+                self.finish_call(call, Err(error), cx);
+                return;
+            }
+        };
+        let mono = current;
         if !call.input.is_object() {
             self.finish_call(call, Err("Input must be a JSON object".into()), cx);
             return;
@@ -292,73 +302,59 @@ impl Monos {
             .get(&mono.id)
             .or_else(|| self.running.get(&call.session).map(|r| &r.view))
             .cloned();
-        // GPUI tests use real account fixtures and must not make live quota
-        // requests; the gate's decision bands are covered in monocode-core.
-        #[cfg(not(test))]
-        if !_usage_checked {
-            let gate = match action.as_str() {
-                "sessions.start" => {
-                    let provider = input["harness"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
-                        .unwrap_or_else(|| "codex".into());
-                    Kind::parse(&provider).and_then(|kind| {
-                        (kind == Kind::Claude).then(|| {
-                            let source_provider =
-                                source.as_ref().map(|v| v.read(cx).summary.provider.clone());
-                            let profile = if source_provider.as_deref() == Some(kind.id()) {
-                                source
-                                    .as_ref()
-                                    .map(|v| v.read(cx).settings.account.clone())
-                                    .unwrap_or_default()
-                            } else {
-                                crate::accounts::get(cx)
-                                    .map(|center| center.read(cx).selected(kind, &project))
-                                    .unwrap_or_default()
-                            };
-                            (kind, app::UsageGateAction::Start, profile)
-                        })
-                    })
-                }
-                "sessions.send" => id(&input, "sessionId")
-                    .ok()
-                    .and_then(|session| {
-                        self.owner.upgrade().and_then(|owner| {
-                            owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                        })
-                    })
-                    .filter(|view| {
-                        monocode_core::files::path_key(&view.read(cx).summary.cwd)
-                            == monocode_core::files::path_key(&project)
-                    })
-                    .and_then(|view| {
-                        let session = view.read(cx);
-                        (session.summary.provider == Kind::Claude.id()).then(|| {
-                            (
-                                Kind::Claude,
-                                app::UsageGateAction::Send,
-                                session.settings.account.clone(),
-                            )
-                        })
-                    }),
-                _ => None,
-            };
-            if let Some((kind, operation, profile)) = gate {
-                let work = cx
-                    .background_executor()
-                    .spawn(async move { app::check_usage_gate(kind, operation, &profile) });
-                let mono = mono.clone();
-                cx.spawn(async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
-                        Ok(()) => this.app_call_ready_with_usage(call, mono, true, window, cx),
-                        Err(error) => this.finish_call(call, Err(error), cx),
-                    });
+        let gate = match action.as_str() {
+            "habits.run" => source.as_ref().and_then(|view| {
+                let session = view.read(cx);
+                (session.summary.provider == Kind::Claude.id()).then(|| {
+                    let account = session.app_action_settings(cx).ok()
+                        .map(|settings| settings.account.id).unwrap_or_default();
+                    (Kind::Claude, app::UsageGateAction::Coordination, account)
                 })
-                .detach();
-                return;
+            }),
+            "sessions.start" => {
+                let provider = input["harness"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
+                    .unwrap_or_else(|| "codex".into());
+                Kind::parse(&provider).and_then(|kind| {
+                    if kind != Kind::Claude { return None; }
+                    let source_provider = source.as_ref().map(|v| v.read(cx).summary.provider.clone());
+                    let profile = if source_provider.as_deref() == Some(kind.id()) {
+                        source.as_ref().and_then(|v| v.read(cx).app_action_settings(cx).ok())
+                            .map(|settings| settings.account.id)
+                            .unwrap_or_default()
+                    } else {
+                        crate::accounts::get(cx)
+                            .map(|center| center.read(cx).selected(kind, &project).id)
+                            .unwrap_or_default()
+                    };
+                    Some((kind, app::UsageGateAction::Start, profile))
+                })
             }
+            "sessions.send" => id(&input, "sessionId")
+                .ok()
+                .and_then(|session| self.owner.upgrade().and_then(|owner| {
+                    owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
+                }))
+                .filter(|view| monocode_core::files::path_key(&view.read(cx).summary.cwd)
+                    == monocode_core::files::path_key(&project))
+                .and_then(|view| {
+                    let session = view.read(cx);
+                    (session.summary.provider == Kind::Claude.id()).then(|| {
+                        let profile = session.app_action_settings(cx).ok()
+                            .map(|settings| settings.account.id).unwrap_or_default();
+                        (Kind::Claude, app::UsageGateAction::Send, profile)
+                    })
+                }),
+            _ => None,
+        };
+        if let Some((kind, operation, account)) = gate
+            && let Some(error) = crate::accounts::get(cx)
+                .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, now_ms() as i64))
+        {
+            self.finish_call(call, Err(error), cx);
+            return;
         }
         let result = match action.as_str() {
             "models.list" => {
@@ -398,9 +394,9 @@ impl Monos {
                         .as_ref()
                         .map(|v| v.read(cx).summary.provider.clone())
                         .unwrap_or_else(|| provider.clone());
-                    let mut settings = source
-                        .as_ref()
-                        .map(|v| v.read(cx).settings.clone())
+                    let mut settings = source.as_ref()
+                        .map(|v| v.read(cx).app_action_settings(cx))
+                        .transpose()?
                         .unwrap_or_default();
                     if source
                         .as_ref()
@@ -809,7 +805,7 @@ impl Monos {
                         "memory.add"|"memory.replace"|"memory.remove"=>{let entry=if action=="memory.remove"{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit(&root,&target,input.get("topic").and_then(Value::as_str),|old|if action=="memory.add"{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
                         "habits.list"=>json!(habits::load(&root,&target)?),
                         "habits.add"=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let h=Habit::new(text(&input,"name",480)?,text(&input,"instructions",32000)?,schedule,now_ms())?;habits::update(&root,&target,|all|{all.push(h.clone());Ok(())})?;json!(h)},
-                        "habits.update"|"habits.run"|"habits.remove"=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action=="habits.remove"{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action=="habits.run"{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){if name.trim().is_empty()||name.chars().count()>120{return Err("Invalid habit name".into());}h.name=name.trim().into();}
+                        "habits.update"|"habits.run"|"habits.remove"=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action=="habits.remove"{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action=="habits.run"{h.run_requested=true;h.app_run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){if name.trim().is_empty()||name.chars().count()>120{return Err("Invalid habit name".into());}h.name=name.trim().into();}
 if let Some(instructions)=input.get("instructions").and_then(Value::as_str){if instructions.trim().is_empty()||instructions.len()>32000{return Err("Invalid habit instructions".into());}h.instructions=instructions.into();}
 if let Some(schedule)=input.get("schedule"){h.schedule=serde_json::from_value(schedule.clone()).map_err(|e|e.to_string())?;h.schedule.validate()?;h.next_run_at=h.schedule.next(now_ms())?;}
 if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=enabled;if enabled{h.next_run_at=h.schedule.next(now_ms())?;}}}Ok(json!(h))})?},

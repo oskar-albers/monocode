@@ -49,6 +49,16 @@ impl Shell {
         result: Result<Value, String>,
         cx: &mut Context<Self>,
     ) {
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.starts_with("Claude usage at "))
+        {
+            self.app_pending
+                .remove(&(call.session, call.request_id.clone()));
+            let _ = call.reply.send(result);
+            return;
+        }
         if !mutating(&call.action) {
             self.app_pending
                 .remove(&(call.session, call.request_id.clone()));
@@ -313,15 +323,6 @@ impl Shell {
         self.persist(cx);
     }
     fn dispatch_app_call(&mut self, call: Call, window: &mut Window, cx: &mut Context<Self>) {
-        self.dispatch_app_call_with_usage(call, false, window, cx);
-    }
-    fn dispatch_app_call_with_usage(
-        &mut self,
-        call: Call,
-        _usage_checked: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         if let Err(error) = self.authorize_app_call(&call, cx) {
             self.finish_app_call(call, Err(error), cx);
             return;
@@ -332,56 +333,42 @@ impl Shell {
         let inherited = caller.settings.clone();
         let input = call.input.clone();
         let action = call.action.clone();
-        // GPUI tests use real account fixtures and must not make live quota
-        // requests; the gate's decision bands are covered in monocode-core.
-        #[cfg(not(test))]
-        if !_usage_checked {
-            let gate = match action.as_str() {
-                "sessions.start" => Kind::parse(input["harness"].as_str().unwrap_or(&provider))
-                    .and_then(|kind| {
-                        (kind == Kind::Claude).then(|| {
-                            let profile = if kind.id() == provider {
-                                inherited.account.clone()
-                            } else {
-                                crate::accounts::get(cx)
-                                    .map(|center| center.read(cx).selected(kind, &project))
-                                    .unwrap_or_default()
-                            };
-                            (kind, app::UsageGateAction::Start, profile)
-                        })
-                    }),
-                "sessions.send" => self
-                    .app_target(&input, call.session, &project, true, cx)
-                    .ok()
-                    .and_then(|id| self.ensure_session(id, cx))
-                    .and_then(|view| {
-                        let session = view.read(cx);
-                        Kind::parse(&session.summary.provider)
-                            .filter(|kind| *kind == Kind::Claude)
-                            .map(|kind| {
-                                (
-                                    kind,
-                                    app::UsageGateAction::Send,
-                                    session.settings.account.clone(),
-                                )
-                            })
-                    }),
-                _ => None,
-            };
-            if let Some((kind, operation, profile)) = gate {
-                let work = cx
-                    .background_executor()
-                    .spawn(async move { app::check_usage_gate(kind, operation, &profile) });
-                cx.spawn(async move |this, cx| {
-                    let result = work.await;
-                    let _ = this.update_in(cx, |this, window, cx| match result {
-                        Ok(()) => this.dispatch_app_call_with_usage(call, true, window, cx),
-                        Err(error) => this.finish_app_call(call, Err(error), cx),
-                    });
-                })
-                .detach();
-                return;
-            }
+        let gate = match action.as_str() {
+            "sessions.start" => Kind::parse(input["harness"].as_str().unwrap_or(&provider))
+                .and_then(|kind| {
+                    (kind == Kind::Claude).then(|| {
+                        let profile = if kind.id() == provider {
+                            self.sessions.get(&call.session)
+                                .and_then(|view| view.read(cx).app_action_settings(cx).ok())
+                                .map(|settings| settings.account.id).unwrap_or_default()
+                        } else {
+                            crate::accounts::get(cx)
+                                .map(|center| center.read(cx).selected(kind, &project).id)
+                                .unwrap_or_default()
+                        };
+                        (kind, app::UsageGateAction::Start, profile)
+                    })
+                }),
+            "sessions.send" => self
+                .app_target(&input, call.session, &project, true, cx)
+                .ok()
+                .and_then(|id| self.ensure_session(id, cx))
+                .and_then(|view| {
+                    let session = view.read(cx);
+                    (session.summary.provider == Kind::Claude.id()).then(|| {
+                        let profile = session.app_action_settings(cx).ok()
+                            .map(|settings| settings.account.id).unwrap_or_default();
+                        (Kind::Claude, app::UsageGateAction::Send, profile)
+                    })
+                }),
+            _ => None,
+        };
+        if let Some((kind, operation, account)) = gate
+            && let Some(error) = crate::accounts::get(cx)
+                .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, monocode_core::usage::now_ms()))
+        {
+            self.finish_app_call(call, Err(error), cx);
+            return;
         }
         let result: Result<Value, String> = match action.as_str() {
             "sessions.list" => Ok(
@@ -419,7 +406,10 @@ impl Shell {
                     let kind = Kind::parse(input["harness"].as_str().unwrap_or(&provider))
                         .ok_or("Unknown harness")?;
                     let placement = self.app_placement(&input, call.session, &project, cx)?;
-                    let mut settings = inherited;
+                    let mut settings = self.sessions.get(&call.session)
+                        .map(|view| view.read(cx).app_action_settings(cx))
+                        .transpose()?
+                        .unwrap_or(inherited);
                     if kind.id() != provider {
                         settings.account = crate::accounts::get(cx)
                             .map(|center| center.read(cx).selected(kind, &project))
