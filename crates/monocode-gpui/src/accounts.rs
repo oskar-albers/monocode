@@ -25,6 +25,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The visible account snapshot refreshes every 15 minutes (5 after reset).
+// Keep it usable through that interval plus a one-minute scheduling margin.
+const USAGE_GATE_MAX_AGE: Duration = Duration::from_secs(16 * 60);
+
 pub(crate) struct Shared(pub Entity<Accounts>);
 impl Global for Shared {}
 pub(crate) fn get(cx: &App) -> Option<Entity<Accounts>> {
@@ -91,6 +95,11 @@ pub(crate) struct Cached {
     pub queued: bool,
 }
 impl Cached {
+    fn fresh_snapshot(&self, now: i64) -> Option<&Snapshot> {
+        let snapshot = self.snapshot.as_ref()?;
+        let age = now.checked_sub(snapshot.updated_at)?;
+        (age >= 0 && age <= USAGE_GATE_MAX_AGE.as_millis() as i64).then_some(snapshot)
+    }
     pub(crate) fn complete(&mut self, result: Result<Snapshot, FetchError>) {
         self.fetching = false;
         match result {
@@ -315,6 +324,20 @@ impl Accounts {
     }
     pub(crate) fn selected(&self, kind: Kind, project: &str) -> Profile {
         self.profile(&self.book.selected(kind, project))
+    }
+    /// Return a fresh snapshot from the same account-keyed cache shown by the
+    /// usage UI. Missing or stale snapshots return no denial, so callers fail
+    /// open. The app-action gate never performs credential or network I/O.
+    pub(crate) fn usage_gate_error(
+        &self,
+        kind: Kind,
+        account_id: &str,
+        action: monocode_core::app_access::UsageGateAction,
+        now: i64,
+    ) -> Option<String> {
+        let key = Key::new(kind, self.profile(account_id), None);
+        let snapshot = self.usage.get(&key)?.fresh_snapshot(now)?;
+        monocode_core::app_access::claude_usage_block(kind, action, Some(snapshot), now)
     }
     /// React's `accountStatus`: a tone, a word, and an optional detail.
     pub(crate) fn status(&self, kind: Kind, id: &str) -> Status {
@@ -875,6 +898,24 @@ impl Drop for Accounts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn usage_gate_accepts_only_fresh_account_cached_snapshots() {
+        let snapshot = Snapshot {
+            windows: vec![usage::Window {
+                used_percent: 91.,
+                minutes: 300,
+                resets_at: None,
+            }],
+            updated_at: 10_000,
+            ..Default::default()
+        };
+        let mut state = Cached::default();
+        assert!(state.fresh_snapshot(10_000).is_none());
+        state.snapshot = Some(snapshot);
+        assert!(state.fresh_snapshot(10_000 + 16 * 60 * 1000).is_some());
+        assert!(state.fresh_snapshot(10_001 + 16 * 60 * 1000).is_none());
+        assert!(state.fresh_snapshot(9_999).is_none());
+    }
     #[test]
     fn usage_cache_preserves_stale_data_on_errors_and_separates_accounts_and_pi_billing() {
         let snapshot = Snapshot {

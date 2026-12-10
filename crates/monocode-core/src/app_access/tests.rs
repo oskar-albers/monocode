@@ -2,6 +2,120 @@ use super::*;
 use crate::{follow_up::State, notes::NoteUpsert};
 use std::path::Path;
 
+fn claude_usage(remaining: f64) -> crate::usage::Snapshot {
+    crate::usage::Snapshot {
+        windows: vec![crate::usage::Window {
+            used_percent: 100.0 - remaining,
+            minutes: 300,
+            resets_at: None,
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn claude_usage_gate_allows_above_slow_down_threshold() {
+    let usage = claude_usage(20.1);
+    for action in [
+        UsageGateAction::Start,
+        UsageGateAction::Send,
+        UsageGateAction::Coordination,
+    ] {
+        assert_eq!(
+            claude_usage_block(Kind::Claude, action, Some(&usage), 0),
+            None
+        );
+    }
+}
+
+#[test]
+fn claude_usage_gate_blocks_new_sessions_at_slow_down() {
+    for remaining in [20.0, 10.1] {
+        let usage = claude_usage(remaining);
+        let percent = if remaining == 20.0 { "20" } else { "10.1" };
+        assert_eq!(
+            claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&usage), 0).unwrap(),
+            format!("Claude usage at {percent}% remaining: slow-down, new sessions blocked")
+        );
+        assert_eq!(
+            claude_usage_block(Kind::Claude, UsageGateAction::Send, Some(&usage), 0),
+            None
+        );
+        assert_eq!(
+            claude_usage_block(
+                Kind::Claude,
+                UsageGateAction::Coordination,
+                Some(&usage),
+                0
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn claude_usage_gate_blocks_starts_and_sends_at_stop() {
+    for remaining in [10.0, 0.0] {
+        let usage = claude_usage(remaining);
+        let percent = if remaining == 0.0 { "0" } else { "10" };
+        let expected =
+            format!("Claude usage at {percent}% remaining: stop, Claude starts and sends blocked");
+        for action in [UsageGateAction::Start, UsageGateAction::Send] {
+            assert_eq!(
+                claude_usage_block(Kind::Claude, action, Some(&usage), 0),
+                Some(expected.clone())
+            );
+        }
+        assert_eq!(
+            claude_usage_block(
+                Kind::Claude,
+                UsageGateAction::Coordination,
+                Some(&usage),
+                0
+            ),
+            Some(format!("Claude usage at {percent}% remaining: stop, scheduled Claude runs and mailbox sends blocked"))
+        );
+    }
+}
+
+#[test]
+fn claude_usage_gate_ignores_other_harnesses_and_unknown_usage() {
+    let exhausted = claude_usage(0.0);
+    assert_eq!(
+        claude_usage_block(Kind::Codex, UsageGateAction::Start, Some(&exhausted), 0),
+        None
+    );
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Send, None, 0),
+        None
+    );
+    // Unknown or unavailable cache entries are represented by `None` and fail open.
+    assert_eq!(claude_usage_block(Kind::Claude, UsageGateAction::Start, None, 0), None);
+}
+
+#[test]
+fn claude_usage_gate_uses_only_the_five_hour_window_and_honors_reset() {
+    let weekly_only = crate::usage::Snapshot {
+        windows: vec![crate::usage::Window {
+            used_percent: 100.0,
+            minutes: 10_080,
+            resets_at: None,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&weekly_only), 0),
+        None
+    );
+
+    let mut reset = claude_usage(0.0);
+    reset.windows[0].resets_at = Some(1);
+    assert_eq!(
+        claude_usage_block(Kind::Claude, UsageGateAction::Start, Some(&reset), 2),
+        None
+    );
+}
+
 fn model() -> Model {
     Model {
         id: "test-model".into(),
@@ -656,5 +770,50 @@ fn launch_identity_and_unsent_prompt_survive_reopen_without_duplicate_sessions()
                 },
             )
             .unwrap();
+    }
+}
+
+#[test]
+fn rolled_back_launch_reservation_can_be_retried_with_the_same_request_id() {
+    for shared in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        crate::git::git(&project, &["init", "-b", "main"]).unwrap();
+        crate::git::git(&project, &["config", "user.name", "Native review"]).unwrap();
+        crate::git::git(&project, &["config", "user.email", "native@example.invalid"]).unwrap();
+        std::fs::write(project.join("file"), "contents\n").unwrap();
+        crate::git::git(&project, &["add", "file"]).unwrap();
+        crate::git::git(&project, &["-c", "commit.gpgsign=false", "commit", "-m", "Initial"]).unwrap();
+        let project = project.to_string_lossy().into_owned();
+        let mut store = if shared {
+            Store::open_monocode(Path::new(":memory:")).unwrap()
+        } else {
+            Store::open(Path::new(":memory:")).unwrap()
+        };
+        let caller = store.create("codex", &project).unwrap();
+        let (first, fresh) = store
+            .create_app_session(caller.id, "late-denial", "same-fingerprint", "claude", &project)
+            .unwrap();
+        assert!(fresh);
+        let checkout = crate::git::create_worktree(Path::new(&project), "HEAD", first.id).unwrap();
+
+        store.rollback_app_launch(
+            caller.id,
+            "late-denial",
+            "same-fingerprint",
+            first.id,
+            Path::new(&project),
+            Some(&checkout),
+        ).unwrap();
+        assert!(!checkout.exists());
+        assert_eq!(crate::git::worktrees(Path::new(&project)).unwrap().len(), 1);
+
+        let (retry, fresh) = store
+            .create_app_session(caller.id, "late-denial", "same-fingerprint", "claude", &project)
+            .unwrap();
+        assert!(fresh);
+        assert_eq!(store.sessions().unwrap().len(), 2);
+        assert_eq!(retry.provider, "claude");
     }
 }

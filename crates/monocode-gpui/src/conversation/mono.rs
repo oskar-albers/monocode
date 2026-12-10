@@ -14,7 +14,13 @@ pub(super) struct ChatState {
     pub(super) delivered: std::collections::HashSet<String>,
     pub(super) sending: Option<String>,
     pub(super) failed: Vec<(String, String)>,
-    pub(super) external: Option<(String, bool)>,
+    pub(super) external: Option<(
+        String,
+        bool,
+        Settings,
+        serde_json::Value,
+        async_channel::Sender<Result<serde_json::Value, String>>,
+    )>,
     /// ModelPicker with `hideSettings`: the model list opens on its own.
     pub(super) models: Option<(Entity<ModelList>, Vec<Subscription>)>,
     /// The setting pills' anchors, by `ComposerMenu::Setting` index.
@@ -31,6 +37,37 @@ pub(crate) struct QueueChanged {
 impl EventEmitter<QueueChanged> for Conversation {}
 impl EventEmitter<Submitted> for Conversation {}
 impl Conversation {
+    /// Match the settings `load` will install before an app action submits to
+    /// this session, even when its conversation entity has not finished loading.
+    pub(crate) fn app_action_settings(&self, cx: &App) -> Result<Settings, String> {
+        let mut settings = self.settings.clone();
+        if !self.loaded
+            && let Some(mut saved) = locked(&self.store)?.agent_settings(self.summary.id)?
+            && saved.revision >= settings.revision
+        {
+            if !self.summary.has_messages
+                && saved.revision == 0
+                && saved.account.id == monocode_core::accounts::DEFAULT
+            {
+                saved.account = crate::accounts::get(cx)
+                    .map(|center| {
+                        center.read(cx).selected(
+                            Kind::from_id(&self.summary.provider),
+                            &self.summary.cwd,
+                        )
+                    })
+                    .unwrap_or_default();
+            }
+            settings = saved;
+        }
+        if settings.account.id != monocode_core::accounts::DEFAULT {
+            if let Some(center) = crate::accounts::get(cx) {
+                settings.account = center.read(cx).profile(&settings.account.id);
+            }
+        }
+        Ok(settings)
+    }
+
     #[cfg(test)]
     pub(crate) fn queue_test_focus(&self, id: &str, index: usize) -> gpui::FocusHandle {
         self.mono_ui.queue_focus[id].0[index].clone()
@@ -103,10 +140,19 @@ impl Conversation {
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono_ui.external.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn mono_unload_history_for_test(&mut self) {
+        self.loaded = true;
+        self.history_unloaded = true;
+        self.status = "Ready".into();
+    }
     pub(crate) fn mono_external_send(
         &mut self,
         prompt: String,
         draft: bool,
+        settings: Settings,
+        response: serde_json::Value,
+        reply: async_channel::Sender<Result<serde_json::Value, String>>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if self.busy
@@ -116,7 +162,7 @@ impl Conversation {
         {
             return Err("Session is busy or has an unsent draft".into());
         }
-        self.mono_ui.external = Some((prompt, draft));
+        self.mono_ui.external = Some((prompt, draft, settings, response, reply));
         if self.history_ready() {
             self.mono_flush_external(cx);
         } else {
@@ -129,12 +175,29 @@ impl Conversation {
         if !self.history_ready() || self.stopping {
             return;
         }
-        if let Some((prompt, draft)) = self.mono_ui.external.take() {
+        if let Some((prompt, draft, settings, response, reply)) = self.mono_ui.external.take() {
+            if !draft
+                && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                    center.read(cx).usage_gate_error(
+                        Kind::from_id(&self.summary.provider),
+                        &settings.account.id,
+                        monocode_core::app_access::UsageGateAction::Send,
+                        monocode_core::usage::now_ms(),
+                    )
+                })
+            {
+                self.status = error;
+                let _ = reply.try_send(Err(self.status.clone()));
+                cx.emit(SessionChanged);
+                cx.notify();
+                return;
+            }
             if draft {
                 self.input.update(cx, |i, cx| i.set_text(prompt, cx));
             } else {
-                self.install_transfer(self.settings.clone(), Some(prompt), cx);
+                self.install_transfer(settings, Some(prompt), cx);
             }
+            let _ = reply.try_send(Ok(response));
         }
     }
     pub(crate) fn mono_attention(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1412,9 +1475,34 @@ impl Conversation {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use monocode_core::{store::Store, transcript::Transcript};
+    use monocode_core::{accounts::Profile, store::Store, transcript::Transcript};
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[gpui::test]
+    fn app_action_settings_uses_the_saved_account_before_session_settings_load(cx: &mut TestAppContext) {
+        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let session = store.create("claude", "/project").unwrap();
+        let saved = Settings {
+            account: Profile::new("saved-account", Path::new("/account-root")),
+            revision: 1,
+            ..Default::default()
+        };
+        store.save_agent_settings(session.id, &saved).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let expected_root = cx.update(|cx| {
+            crate::accounts::install(store.clone(), cx);
+            crate::accounts::get(cx).unwrap().read(cx).root.clone()
+        });
+        let view = cx.new(|cx| Conversation::new(session, store, cx));
+        view.update(cx, |view, _| {
+            view.settings.account = Profile::new("stale-memory-account", Path::new("/account-root"));
+        });
+
+        let resolved = view.read_with(cx, |view, cx| view.app_action_settings(cx).unwrap());
+        assert_eq!(resolved.account.id, "saved-account");
+        assert_eq!(resolved.account.root.as_ref(), Some(&expected_root));
+    }
 
     #[gpui::test]
     fn long_reports_preserve_card_and_follow_up_positions(cx: &mut TestAppContext) {

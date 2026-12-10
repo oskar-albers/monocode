@@ -55,6 +55,10 @@ impl Monos {
         }
         Ok(mono)
     }
+    fn finish_uncached(&mut self, call: Call, result: Result<Value, String>) {
+        self.app_pending.remove(&(call.session, call.request_id.clone()));
+        let _ = call.reply.send(result);
+    }
     fn finish_call(&mut self, call: Call, result: Result<Value, String>, cx: &mut Context<Self>) {
         let key = (call.session, call.request_id.clone());
         self.app_pending.remove(&key);
@@ -100,6 +104,7 @@ impl Monos {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                let mut start_denial = None;
                 let result = result.map(|(value, effect)| {
                     match effect {
                         Effect::None => (),
@@ -114,6 +119,28 @@ impl Monos {
                         }
                         Effect::Start(summary, settings, _prompt, draft, placement) => {
                             let id = summary.id;
+                            let denial = this.app_caller(&call).and_then(|current| {
+                                current.project(Some(&summary.cwd))?;
+                                if summary.provider == Kind::Claude.id() {
+                                    crate::accounts::get(cx)
+                                        .and_then(|center| center.read(cx).usage_gate_error(
+                                            Kind::Claude,
+                                            &settings.account.id,
+                                            app::UsageGateAction::Start,
+                                            now_ms() as i64,
+                                        ))
+                                        .map_or(Ok(()), Err)
+                                } else {
+                                    Ok(())
+                                }
+                            }).err();
+                            if let Some(error) = denial {
+                                // The grant/quota may have changed while model lookup
+                                // and checkout ran. Do not install the new session.
+                                let _ = locked(&this.store).and_then(|mut store| store.delete(id));
+                                start_denial = Some(error);
+                                return value;
+                            }
                             let caller = call.session;
                             let origin = this
                                 .chats
@@ -159,6 +186,10 @@ impl Monos {
                     this.changed(cx);
                     value
                 });
+                if let Some(error) = start_denial {
+                    this.finish_uncached(call, Err(error));
+                    return;
+                }
                 this.finish_call(call, result, cx);
             });
         })
@@ -247,6 +278,18 @@ impl Monos {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let current = match self.app_caller(&call) {
+            Ok(current) if current.id == mono.id => current,
+            Ok(_) => {
+                self.finish_call(call, Err("This Mono no longer owns this app capability".into()), cx);
+                return;
+            }
+            Err(error) => {
+                self.finish_call(call, Err(error), cx);
+                return;
+            }
+        };
+        let mono = current;
         if !call.input.is_object() {
             self.finish_call(call, Err("Input must be a JSON object".into()), cx);
             return;
@@ -282,6 +325,24 @@ impl Monos {
             .get(&mono.id)
             .or_else(|| self.running.get(&call.session).map(|r| &r.view))
             .cloned();
+        let gate = match action.as_str() {
+            "habits.run" => source.as_ref().and_then(|view| {
+                let session = view.read(cx);
+                (session.summary.provider == Kind::Claude.id()).then(|| {
+                    let account = session.app_action_settings(cx).ok()
+                        .map(|settings| settings.account.id).unwrap_or_default();
+                    (Kind::Claude, app::UsageGateAction::Coordination, account)
+                })
+            }),
+            _ => None,
+        };
+        if let Some((kind, operation, account)) = gate
+            && let Some(error) = crate::accounts::get(cx)
+                .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, now_ms() as i64))
+        {
+            self.finish_uncached(call, Err(error));
+            return;
+        }
         let result = match action.as_str() {
             "models.list" => {
                 let profiles = Kind::ALL
@@ -320,9 +381,9 @@ impl Monos {
                         .as_ref()
                         .map(|v| v.read(cx).summary.provider.clone())
                         .unwrap_or_else(|| provider.clone());
-                    let mut settings = source
-                        .as_ref()
-                        .map(|v| v.read(cx).settings.clone())
+                    let mut settings = source.as_ref()
+                        .map(|v| v.read(cx).app_action_settings(cx))
+                        .transpose()?
                         .unwrap_or_default();
                     if source
                         .as_ref()
@@ -350,6 +411,19 @@ impl Monos {
                         return;
                     }
                 };
+                if kind == Kind::Claude
+                    && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                        center.read(cx).usage_gate_error(
+                            kind,
+                            &settings.account.id,
+                            app::UsageGateAction::Start,
+                            now_ms() as i64,
+                        )
+                    })
+                {
+                    self.finish_uncached(call, Err(error));
+                    return;
+                }
                 let draft = flag(&input, "draft", false);
                 let request = call.request_id.clone();
                 self.call_work(
@@ -456,8 +530,37 @@ impl Monos {
                     }
                     match text(&input, "prompt", 65536) {
                         Ok(prompt) => {
+                            let send_settings = match view.read(cx).app_action_settings(cx) {
+                                Ok(settings) => settings,
+                                Err(error) => {
+                                    self.finish_call(call, Err(error), cx);
+                                    return;
+                                }
+                            };
+                            if action == "sessions.send"
+                                && view.read(cx).summary.provider == Kind::Claude.id()
+                                && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                                    center.read(cx).usage_gate_error(
+                                        Kind::Claude,
+                                        &send_settings.account.id,
+                                        app::UsageGateAction::Send,
+                                        now_ms() as i64,
+                                    )
+                                })
+                            {
+                                self.finish_uncached(call, Err(error));
+                                return;
+                            }
+                            let (reply, result) = async_channel::bounded(1);
                             let sent = view.update(cx, |v, cx| {
-                                v.mono_external_send(prompt, action == "sessions.draft", cx)
+                                v.mono_external_send(
+                                    prompt,
+                                    action == "sessions.draft",
+                                    send_settings,
+                                    json!({"accepted":true}),
+                                    reply,
+                                    cx,
+                                )
                             });
                             if let Err(e) = sent {
                                 self.finish_call(call, Err(e), cx);
@@ -490,7 +593,21 @@ impl Monos {
                                 }
                                 self.save(cx);
                             }
-                            Ok(json!({"accepted":true}))
+                            cx.spawn(async move |this, cx| {
+                                let result = result
+                                    .recv()
+                                    .await
+                                    .unwrap_or_else(|_| Err("Session send was cancelled".into()));
+                                let _ = this.update_in(cx, |this, _, cx| {
+                                    if result.is_err() {
+                                        this.finish_uncached(call, result);
+                                    } else {
+                                        this.finish_call(call, result, cx);
+                                    }
+                                });
+                            })
+                            .detach();
+                            return;
                         }
                         Err(e) => Err(e),
                     }
@@ -732,7 +849,7 @@ impl Monos {
                         "memory.add"|"memory.replace"|"memory.remove"=>{let entry=if action=="memory.remove"{None}else{Some(memory::entry(&text(&input,"fact",4000)?,&memory::date(),input.get("until").and_then(Value::as_str))?)};let find=input.get("find").and_then(Value::as_str).unwrap_or_default();let hash=memory::edit(&root,&target,input.get("topic").and_then(Value::as_str),|old|if action=="memory.add"{Ok(memory::add(old,entry.as_deref().unwrap()))}else{memory::replace(old,find,entry.as_deref(),&memory::date())})?;json!({"hash":hash})},
                         "habits.list"=>json!(habits::load(&root,&target)?),
                         "habits.add"=>{let schedule:habits::Schedule=serde_json::from_value(input.get("schedule").cloned().ok_or("Provide schedule")?).map_err(|e|e.to_string())?;let h=Habit::new(text(&input,"name",480)?,text(&input,"instructions",32000)?,schedule,now_ms())?;habits::update(&root,&target,|all|{all.push(h.clone());Ok(())})?;json!(h)},
-                        "habits.update"|"habits.run"|"habits.remove"=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action=="habits.remove"{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action=="habits.run"{h.run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){if name.trim().is_empty()||name.chars().count()>120{return Err("Invalid habit name".into());}h.name=name.trim().into();}
+                        "habits.update"|"habits.run"|"habits.remove"=>{let id=text(&input,"id",128)?;habits::update(&root,&target,|all|{let index=all.iter().position(|h|h.id==id).ok_or("Habit not found")?;if action=="habits.remove"{all.remove(index);return Ok(json!({"removed":true}));}let h=&mut all[index];if action=="habits.run"{h.run_requested=true;h.app_run_requested=true;}else{if let Some(name)=input.get("name").and_then(Value::as_str){if name.trim().is_empty()||name.chars().count()>120{return Err("Invalid habit name".into());}h.name=name.trim().into();}
 if let Some(instructions)=input.get("instructions").and_then(Value::as_str){if instructions.trim().is_empty()||instructions.len()>32000{return Err("Invalid habit instructions".into());}h.instructions=instructions.into();}
 if let Some(schedule)=input.get("schedule"){h.schedule=serde_json::from_value(schedule.clone()).map_err(|e|e.to_string())?;h.schedule.validate()?;h.next_run_at=h.schedule.next(now_ms())?;}
 if let Some(enabled)=input.get("enabled").and_then(Value::as_bool){h.enabled=enabled;if enabled{h.next_run_at=h.schedule.next(now_ms())?;}}}Ok(json!(h))})?},

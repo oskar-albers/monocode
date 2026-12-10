@@ -12,9 +12,16 @@ use serde_json::{Value, json};
 mod tests;
 
 type Placement = Option<(i64, Edge)>;
+struct LaunchRollback {
+    caller: i64,
+    request: String,
+    fingerprint: String,
+    project: String,
+    checkout: Option<String>,
+}
 enum Effect {
     None,
-    Start(Box<(Session, Settings, bool, bool, Placement)>),
+    Start(Box<(Session, Settings, bool, bool, Placement, LaunchRollback)>),
     Groups(String, monocode_core::session_groups::Groups),
     Archive(i64),
 }
@@ -42,6 +49,11 @@ impl Shell {
             }
             Err(error) => self.error = Some(format!("Operator app access: {error}")),
         }
+    }
+    fn finish_app_call_uncached(&mut self, call: Call, result: Result<Value, String>) {
+        self.app_pending
+            .remove(&(call.session, call.request_id.clone()));
+        let _ = call.reply.send(result);
     }
     fn finish_app_call(
         &mut self,
@@ -87,16 +99,36 @@ impl Shell {
         F: FnOnce(Database) -> Result<(Value, Effect), String> + Send + 'static,
     {
         let store = self.store.clone();
+        let rollback_store = store.clone();
         let work = cx.background_executor().spawn(async move { work(store) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let Ok((result, start_denial)) = this.update_in(cx, |this, window, cx| {
+                let mut start_denial = None;
                 let result = result.map(|(value, effect)| {
                     match effect {
                         Effect::None => (),
                         Effect::Start(start) => {
-                            let (summary, settings, draft, reveal, placement) = *start;
+                            let (summary, settings, draft, reveal, placement, rollback) = *start;
                             let id = summary.id;
+                            let denial = this.authorize_app_call(&call, cx).and_then(|_| {
+                                if summary.provider == Kind::Claude.id() {
+                                    crate::accounts::get(cx)
+                                        .and_then(|center| center.read(cx).usage_gate_error(
+                                            Kind::Claude,
+                                            &settings.account.id,
+                                            app::UsageGateAction::Start,
+                                            monocode_core::usage::now_ms(),
+                                        ))
+                                        .map_or(Ok(()), Err)
+                                } else {
+                                    Ok(())
+                                }
+                            }).err();
+                            if let Some(error) = denial {
+                                start_denial = Some((error, id, rollback));
+                                return value;
+                            }
                             this.draft_sessions.insert(id);
                             this.sidebar_hidden_sessions.remove(&id);
                             this.session_worktrees
@@ -128,8 +160,34 @@ impl Shell {
                     cx.notify();
                     value
                 });
-                this.finish_app_call(call, result, cx);
-            });
+                (result, start_denial)
+            }) else {
+                return;
+            };
+            if let Some((error, id, rollback)) = start_denial {
+                let store = rollback_store;
+                let cleanup = cx.background_executor().spawn(async move {
+                    locked(&store)?.rollback_app_launch(
+                        rollback.caller,
+                        &rollback.request,
+                        &rollback.fingerprint,
+                        id,
+                        std::path::Path::new(&rollback.project),
+                        rollback.checkout.as_deref().map(std::path::Path::new),
+                    )
+                });
+                let error = match cleanup.await {
+                    Ok(()) => error,
+                    Err(cleanup) => format!("{error}; launch rollback failed: {cleanup}"),
+                };
+                let _ = this.update_in(cx, |this, _, _| {
+                    this.finish_app_call_uncached(call, Err(error));
+                });
+            } else {
+                let _ = this.update_in(cx, |this, _, cx| {
+                    this.finish_app_call(call, result, cx);
+                });
+            }
         })
         .detach();
     }
@@ -359,7 +417,10 @@ impl Shell {
                     let kind = Kind::parse(input["harness"].as_str().unwrap_or(&provider))
                         .ok_or("Unknown harness")?;
                     let placement = self.app_placement(&input, call.session, &project, cx)?;
-                    let mut settings = inherited;
+                    let mut settings = self.sessions.get(&call.session)
+                        .map(|view| view.read(cx).app_action_settings(cx))
+                        .transpose()?
+                        .unwrap_or(inherited);
                     if kind.id() != provider {
                         settings.account = crate::accounts::get(cx)
                             .map(|center| center.read(cx).selected(kind, &project))
@@ -374,6 +435,19 @@ impl Shell {
                         return;
                     }
                 };
+                if kind == Kind::Claude
+                    && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                        center.read(cx).usage_gate_error(
+                            kind,
+                            &settings.account.id,
+                            app::UsageGateAction::Start,
+                            monocode_core::usage::now_ms(),
+                        )
+                    })
+                {
+                    self.finish_app_call_uncached(call, Err(error));
+                    return;
+                }
                 let caller = call.session;
                 let request = call.request_id.clone();
                 let fingerprint = app::fingerprint(&action, &input);
@@ -390,8 +464,12 @@ impl Shell {
                     let title=app::optional_text(&input,"title",160)?.unwrap_or_else(||prompt.chars().take(160).collect());
                     let mut store=locked(&store)?;
                     let (mut summary,fresh)=store.create_app_session(caller,&request,&fingerprint,kind.id(),&project)?;
+                    let mut created_checkout = None;
                     if fresh {
                         if let Err(error)=app::launch_checkout(&input,&project,summary.id,&mut settings) {let _=store.delete(summary.id);return Err(error);}
+                        if input["workspaceMode"] == "worktree" {
+                            created_checkout = settings.worktree_cwd.clone();
+                        }
                         store.title(summary.id,&title)?;summary.title=title;
                         store.configure_agent(summary.id,kind.id(),&settings)?;
                         store.save_started_link(summary.id,caller)?;
@@ -400,7 +478,14 @@ impl Shell {
                     }
                     let draft=input["draft"].as_bool().unwrap_or(false);let reveal=input["reveal"].as_bool().unwrap_or(false);
                     let value=json!({"id":summary.id,"sessionId":summary.id,"cwd":project,"harness":kind.id(),"model":settings.model,"submitted":!draft,"draft":draft,"accepted":true});
-                    Ok((value,if fresh {Effect::Start(Box::new((summary,settings,draft,reveal,placement)))}else{Effect::None}))
+                    let rollback = LaunchRollback {
+                        caller,
+                        request: request.clone(),
+                        fingerprint: fingerprint.clone(),
+                        project: project.clone(),
+                        checkout: created_checkout,
+                    };
+                    Ok((value,if fresh {Effect::Start(Box::new((summary,settings,draft,reveal,placement,rollback)))}else{Effect::None}))
                 },cx);
                 return;
             }
@@ -498,12 +583,33 @@ impl Shell {
                                 match app::prompt(&input) {
                                     Err(e) => Err(e),
                                     Ok(prompt) => {
+                                        let send_settings = match view.read(cx).app_action_settings(cx) {
+                                            Ok(settings) => settings,
+                                            Err(error) => {
+                                                self.finish_app_call(call, Err(error), cx);
+                                                return;
+                                            }
+                                        };
+                                        if action == "sessions.send"
+                                            && view.read(cx).summary.provider == Kind::Claude.id()
+                                            && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                                                center.read(cx).usage_gate_error(
+                                                    Kind::Claude,
+                                                    &send_settings.account.id,
+                                                    app::UsageGateAction::Send,
+                                                    monocode_core::usage::now_ms(),
+                                                )
+                                            })
+                                        {
+                                            self.finish_app_call_uncached(call, Err(error));
+                                            return;
+                                        }
                                         view.update(cx, |v, cx| {
                                             if action == "sessions.draft" {
                                                 v.save_app_draft(prompt, cx)
                                             } else {
                                                 v.install_transfer(
-                                                    v.settings.clone(),
+                                                    send_settings,
                                                     Some(prompt),
                                                     cx,
                                                 )

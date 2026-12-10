@@ -30,6 +30,20 @@ fn call(
     input: Value,
     cx: &mut TestAppContext,
 ) -> Result<Value, String> {
+    let result = begin_call(window, caller, request, action, input, cx);
+    cx.run_until_parked();
+    result
+        .try_recv()
+        .expect("the app action must settle after its writes")
+}
+fn begin_call(
+    window: WindowHandle<Shell>,
+    caller: i64,
+    request: &str,
+    action: &str,
+    input: Value,
+    cx: &mut TestAppContext,
+) -> mpsc::Receiver<Result<Value, String>> {
     let (reply, result) = mpsc::channel();
     window
         .update(cx, |shell, window, cx| {
@@ -46,10 +60,35 @@ fn call(
             )
         })
         .unwrap();
-    cx.run_until_parked();
     result
-        .try_recv()
-        .expect("the app action must settle after its writes")
+}
+
+fn cache_claude_usage(window: WindowHandle<Shell>, used_percent: f64, cx: &mut TestAppContext) {
+    let store = window.update(cx, |shell, _, _| shell.store.clone()).unwrap();
+    cx.update(|cx| crate::accounts::install(store, cx));
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        let key = crate::accounts::Key::new(
+            Kind::Claude,
+            center.profile(monocode_core::accounts::DEFAULT),
+            None,
+        );
+        center.usage.insert(
+            key,
+            crate::accounts::Cached {
+                snapshot: Some(monocode_core::usage::Snapshot {
+                    windows: vec![monocode_core::usage::Window {
+                        used_percent,
+                        minutes: 300,
+                        resets_at: None,
+                    }],
+                    updated_at: monocode_core::usage::now_ms(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    });
 }
 fn launch(
     window: WindowHandle<Shell>,
@@ -64,6 +103,28 @@ fn launch(
     call(window, caller, request, "sessions.start", input, cx).unwrap()["sessionId"]
         .as_i64()
         .unwrap()
+}
+
+#[gpui::test]
+fn late_claude_start_denial_rolls_back_reservation_for_same_id_retry(
+    cx: &mut TestAppContext,
+) {
+    let (window, _, caller) = setup(cx);
+    cache_claude_usage(window, 0., cx);
+    let input = json!({
+        "prompt":"Review this project",
+        "harness":"claude",
+        "draft":true
+    });
+    let pending = begin_call(window, caller, "late-denial", "sessions.start", input.clone(), cx);
+    cache_claude_usage(window, 95., cx);
+    cx.run_until_parked();
+    let denied = pending.try_recv().unwrap().unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    cache_claude_usage(window, 30., cx);
+    let retried = call(window, caller, "late-denial", "sessions.start", input, cx).unwrap();
+    assert_eq!(retried["accepted"], true);
 }
 
 #[gpui::test]
