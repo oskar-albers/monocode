@@ -82,9 +82,9 @@ const POLL_MS = 2_000;
 function habitRunModel(harness: Session["harness"], model: string): string {
   const resolved = resolveModel(harness, model);
   const catalog = modelsFor(harness);
-  // An empty catalog means discovery has not provided a way to validate the
-  // model yet (notably for Codex, which has no bundled model list).
-  if (catalog.length === 0) return resolved.id;
+  // An empty catalog has no stored model to validate, so use the harness
+  // default (the Codex CLI default when no model id is available).
+  if (catalog.length === 0) return resolveModel(harness).id;
   return catalog.some((entry) => entry.id === resolved.id)
     ? resolved.id
     : resolveModel(harness).id;
