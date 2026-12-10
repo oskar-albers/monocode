@@ -11,10 +11,11 @@ import {
 } from "../../sessions/model/sessionFolders";
 import type { Note } from "../../notes";
 import type { Worktree } from "../../source-control/model/worktrees";
+import { idleRateLimits } from "../../providers/model/rateLimits";
 import { handleAgentApp, notePreview, type AgentAppHost } from "./agentApp";
 
 vi.mock("../../../integrations/harness/core/availability", () => ({
-  isHarnessAvailable: (id: string) => id === "codex",
+  isHarnessAvailable: (id: string) => id === "codex" || id === "claude",
 }));
 
 const note: Note = {
@@ -79,6 +80,16 @@ function fixture() {
   source.id = "lead";
   const host: AgentAppHost = {
     start: vi.fn(async () => {}),
+    claudeUsage: vi.fn(async () => ({
+      provider: "claude" as const,
+      session: null,
+      weekly: null,
+      monthly: null,
+      resetCredits: null,
+      updatedAt: 0,
+      error: null,
+      status: "unavailable" as const,
+    })),
     sessions: vi.fn(async () => [
       {
         id: "other",
@@ -110,6 +121,59 @@ function fixture() {
 }
 
 describe("agent app commands", () => {
+  it("blocks app API Claude starts in slow-down", async () => {
+    const { source, host } = fixture();
+    vi.mocked(host.claudeUsage).mockResolvedValue({
+      ...idleRateLimits("claude"),
+      status: "ok",
+      session: { usedPercent: 80, windowMinutes: 300, resetsAt: null },
+    });
+    await expect(
+      handleAgentApp(
+        source,
+        "claude-start",
+        "sessions.start",
+        { prompt: "Review this", harness: "claude" },
+        host,
+      ),
+    ).rejects.toThrow(
+      "Claude usage at 20% remaining: slow-down, new sessions blocked",
+    );
+    expect(host.start).not.toHaveBeenCalled();
+  });
+
+  it("blocks app API sends to Claude at stop while preserving other sends", async () => {
+    const { source, host } = fixture();
+    vi.mocked(host.session).mockResolvedValueOnce({
+      ...newSession("claude", source.cwd),
+      id: "other",
+    });
+    vi.mocked(host.claudeUsage).mockResolvedValue({
+      ...idleRateLimits("claude"),
+      status: "ok",
+      session: { usedPercent: 90, windowMinutes: 300, resetsAt: null },
+    });
+    await expect(
+      handleAgentApp(
+        source,
+        "claude-send",
+        "sessions.send",
+        { sessionId: "other", prompt: "Continue" },
+        host,
+      ),
+    ).rejects.toThrow("Claude usage at 10% remaining: stop");
+    expect(host.send).not.toHaveBeenCalled();
+    await handleAgentApp(
+      source,
+      "codex-send",
+      "sessions.send",
+      { sessionId: "other", prompt: "Continue" },
+      host,
+    );
+    expect(host.send).toHaveBeenCalledTimes(1);
+    expect(host.claudeUsage).toHaveBeenCalledTimes(1);
+  });
+
   it("reads a listed project session in bounded pages", async () => {
     const { source, host } = fixture();
     const result = await handleAgentApp(

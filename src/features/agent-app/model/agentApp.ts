@@ -32,6 +32,8 @@ import { pathKey } from "../../../shared/lib/paths";
 import type { SplitDir } from "../../workspace/model/layout";
 import { consumeOperatorCommand } from "../../sessions/model/operatorCommand";
 import { sessionConversationPage } from "./sessionConversation";
+import { claudeUsageBlock, type ClaudeUsageOperation } from "./claudeUsageGate";
+import type { ProviderRateLimits } from "../../providers/model/rateLimits";
 
 export type AppSessionListing = {
   id: string;
@@ -60,6 +62,7 @@ export type AgentAppHost = {
     prompt: string,
     requestId: string,
   ): Promise<{ alreadySubmitted: boolean }>;
+  claudeUsage(accountId?: string): Promise<ProviderRateLimits>;
   draft(
     id: string,
     prompt: string,
@@ -330,7 +333,13 @@ export async function handleAgentApp(
         );
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(requestId))
         throw new Error("Invalid request ID");
-      await projectSession(source, id, host);
+      const target = await projectSession(source, id, host);
+      await requireClaudeUsage(
+        host,
+        target.harness,
+        "send",
+        target.providerAccountId,
+      );
       const result = await host.send(
         id,
         prompt,
@@ -384,6 +393,7 @@ export async function handleAgentApp(
           ? undefined
           : (optionalString(input.besideSessionId, "besideSessionId", 256) ??
             source.id);
+      await requireClaudeUsage(host, launch.harness, "start");
       const id = `app-${source.id}-${requestId}`;
       if (besideSessionId)
         await host.start(launch, id, {
@@ -532,4 +542,22 @@ export async function handleAgentApp(
       });
     }
   }
+}
+
+async function requireClaudeUsage(
+  host: AgentAppHost,
+  harness: HarnessId,
+  operation: ClaudeUsageOperation,
+  accountId?: string,
+): Promise<void> {
+  if (harness !== "claude") return;
+  let limits: ProviderRateLimits;
+  try {
+    limits = await host.claudeUsage(accountId);
+  } catch {
+    // Unknown or unavailable usage is deliberately fail-open.
+    return;
+  }
+  const error = claudeUsageBlock(harness, operation, limits);
+  if (error) throw new Error(error);
 }

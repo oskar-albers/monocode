@@ -396,6 +396,7 @@ import {
   supportsProviderAccounts,
   type ProviderAccountProvider,
 } from "../features/providers/model/providerAccounts";
+import { loadRateLimits } from "../features/providers/model/rateLimitsCache";
 import {
   HARNESSES,
   HARNESS_LABEL,
@@ -9294,6 +9295,12 @@ function Workspace({
                 throw new Error("Session ID already has a different draft");
               await launchQuickSessionRef.current(launch, id, placement);
             },
+            claudeUsage: (accountId) =>
+              loadRateLimits(
+                "claude",
+                accountId ?? selectedProviderAccountId("claude", source.cwd),
+                true,
+              ),
             sessions: async (cwd): Promise<AppSessionListing[]> => {
               const stored = await listSessionsByProject(cwd);
               const byId = new Map<string, AppSessionListing>();
