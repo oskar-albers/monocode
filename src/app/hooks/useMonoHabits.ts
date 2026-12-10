@@ -2,10 +2,12 @@ import { useEffect, useRef } from "react";
 import type { ControlOutcome } from "../../features/orchestration/model/orchestration";
 import {
   newSession,
+  HARNESSES,
   type Block,
   type MonoSpawnedSession,
   type Session,
 } from "../../features/sessions/model/session";
+import { modelsFor, resolveModel } from "../../features/sessions/model/models";
 import {
   findMono,
   listMonos,
@@ -76,6 +78,31 @@ export type MonoHabitHost = {
 };
 
 const POLL_MS = 2_000;
+
+/** Use the Mono's current model when its harness still advertises it. */
+function habitRunModel(harness: Session["harness"], model: string): string {
+  const resolved = resolveModel(harness, model);
+  const catalog = modelsFor(harness);
+  // Keep the saved choice while discovery is pending, unless it clearly names
+  // a different harness. The CLI can use that saved id without a catalog.
+  if (catalog.length === 0)
+    return clearlyForeignModel(harness, model)
+      ? resolveModel(harness).id
+      : model;
+  return catalog.some((entry) => entry.id === resolved.id)
+    ? resolved.id
+    : resolveModel(harness).id;
+}
+
+function clearlyForeignModel(harness: Session["harness"], model: string): boolean {
+  const colon = model.indexOf(":");
+  const prefix = colon < 0 ? undefined : HARNESSES.find((id) => id === model.slice(0, colon));
+  if (prefix && prefix !== harness) return true;
+  const id = prefix === harness ? model.slice(colon + 1) : model;
+  if (harness === "claude") return /^(gpt-|claude-gpt-|o1-|o3-)/.test(id);
+  if (harness === "codex") return /^(claude-|opus$|sonnet$|haiku$)/.test(id);
+  return false;
+}
 
 /** The last thing the run said, which is its message to the user. */
 function finalReply(session: Session | undefined): string {
@@ -182,7 +209,7 @@ export function useMonoHabits(host: MonoHabitHost, enabled = true) {
         ...newSession(
           mono.harness,
           mono.cwd,
-          mono.model,
+          habitRunModel(mono.harness, mono.model),
           "full-access",
           mono.modelSettings,
         ),

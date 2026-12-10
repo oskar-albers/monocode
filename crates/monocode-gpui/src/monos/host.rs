@@ -356,11 +356,12 @@ impl Monos {
                     call,
                     target,
                     move |store| {
-                        let models = if input.get("model").is_some()
-                            || input.get("modelSettings").is_some()
-                            || input.get("effort").is_some()
-                        {
-                            monocode_core::catalog::models_for(kind, &settings.account)?
+                        let models = if app::launch_needs_model_catalog(&input, &settings) {
+                            app::launch_models_after_discovery(
+                                &input,
+                                monocode_core::catalog::models_for(kind, &settings.account),
+                                monocode_core::catalog::cached_models_for(kind, &settings.account),
+                            )?
                         } else {
                             monocode_core::catalog::cached_models_for(kind, &settings.account)
                                 .unwrap_or_default()

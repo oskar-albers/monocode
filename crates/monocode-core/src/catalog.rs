@@ -393,6 +393,132 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
     Ok(models)
 }
 
+/// Keep an inherited model only while the selected harness still advertises
+/// it. A model from another known harness is cleared when discovery is
+/// unavailable, allowing that harness to use its own default.
+pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
+    if let Some(model) = current.and_then(|id| {
+        let model = model_for_id(kind, available, id)?;
+        let normalized = catalog_model_id(kind, id);
+        let resolved = if model.id == id {
+            model.id.clone()
+        } else {
+            model
+                .alias_target
+                .as_deref()
+                .filter(|target| {
+                    normalized
+                        .as_deref()
+                        .is_some_and(|id| catalog_model_id(kind, target).as_deref() == Some(id))
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| model.id.clone())
+        };
+        Some(preserve_context(kind, id, resolved))
+    }) {
+        return Some(model);
+    }
+    if let Some(model) = available
+        .iter()
+        .find(|m| m.default)
+        .or_else(|| available.first())
+    {
+        return Some(model.id.clone());
+    }
+    if current.is_some_and(|id| known_foreign_model(kind, id)) {
+        return None;
+    }
+    current.and_then(|id| catalog_model_id(kind, id).map(|model| preserve_context(kind, id, model)))
+}
+
+/// Find the catalog entry for an ID, preferring an exact advertised ID over
+/// aliases or normalized matches elsewhere in the catalog.
+pub fn model_for_id<'a>(kind: Kind, available: &'a [Model], id: &str) -> Option<&'a Model> {
+    available
+        .iter()
+        .find(|model| model.id == id)
+        .or_else(|| {
+            available
+                .iter()
+                .find(|model| model.alias_target.as_deref() == Some(id))
+        })
+        .or_else(|| {
+            available
+                .iter()
+                .find(|model| model_matches_id(kind, model, id))
+        })
+}
+
+fn preserve_context(kind: Kind, current: &str, model: String) -> String {
+    if kind == Kind::Claude && current.ends_with("[1m]") && !model.ends_with("[1m]") {
+        format!("{model}[1m]")
+    } else {
+        model
+    }
+}
+
+fn catalog_model_id(kind: Kind, id: &str) -> Option<String> {
+    let (base, suffix) = id
+        .split_once('[')
+        .map_or((id, None), |(base, suffix)| (base, Some(suffix)));
+    let normalized = crate::store::native_model(base, kind.id())?;
+    match suffix {
+        Some(suffix) if kind != Kind::Claude || !suffix.eq_ignore_ascii_case("1m]") => {
+            Some(format!("{normalized}[{suffix}"))
+        }
+        _ => Some(normalized),
+    }
+}
+
+pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
+    let normalized = catalog_model_id(kind, id);
+    std::iter::once(model.id.as_str())
+        .chain(model.alias_target.as_deref())
+        .any(|candidate| {
+            candidate == id
+                || normalized
+                    .as_deref()
+                    .is_some_and(|id| catalog_model_id(kind, candidate).as_deref() == Some(id))
+        })
+}
+
+pub fn same_model_id(
+    kind: Kind,
+    left: Option<&str>,
+    right: Option<&str>,
+    available: &[Model],
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) if left == right => true,
+        (Some(left), Some(right)) => {
+            let left_native = catalog_model_id(kind, left);
+            let right_native = catalog_model_id(kind, right);
+            if left_native.is_some() && left_native == right_native {
+                return true;
+            }
+            available.iter().any(|model| {
+                model_matches_id(kind, model, left) && model_matches_id(kind, model, right)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn known_foreign_model(kind: Kind, id: &str) -> bool {
+    let id = id.split_once(':').map_or(id, |(_, model)| model);
+    match kind {
+        Kind::Claude => {
+            id.starts_with("gpt-")
+                || id.starts_with("claude-gpt-")
+                || id.starts_with("o1-")
+                || id.starts_with("o3-")
+        }
+        Kind::Codex => id.starts_with("claude-") || matches!(id, "opus" | "sonnet" | "haiku"),
+        _ => false,
+    }
+}
+
 fn model(id: &str, name: &str) -> Model {
     Model {
         id: id.into(),
@@ -882,6 +1008,81 @@ fn query_provider(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_model_replaces_unavailable_and_cross_harness_models() {
+        let current = model("claude-sonnet-5-5", "Sonnet");
+        let mut fallback = model("claude-haiku-5-5", "Haiku");
+        fallback.default = true;
+        let available = [current.clone(), fallback.clone()];
+
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-5"), &available),
+            Some("claude-sonnet-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("gpt-6.2-sol"), &available),
+            Some("claude-haiku-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-4"), &available),
+            Some("claude-haiku-5-5".into())
+        );
+        assert_eq!(run_model(Kind::Claude, Some("gpt-6.2-sol"), &[]), None);
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:gpt-6.2-sol"), &[]),
+            None
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-sonnet-5-4"), &[]),
+            Some("claude-sonnet-5-4".into())
+        );
+        let alias = Model {
+            id: "opus".into(),
+            alias_target: Some("claude-opus-5-5".into()),
+            ..model("opus", "Opus")
+        };
+        let aliases = [alias];
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude-opus-5-5"), &aliases),
+            Some("claude-opus-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5"), &aliases),
+            Some("claude-opus-5-5".into())
+        );
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5[1m]"), &aliases),
+            Some("claude-opus-5-5[1m]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_keeps_claude_context_when_catalog_is_empty() {
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5[1m]"), &[]),
+            Some("claude-opus-5-5[1m]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_preserves_exact_catalog_ids_with_bracketed_suffixes() {
+        let preview = model("custom[preview]", "Custom preview");
+        assert_eq!(
+            run_model(Kind::Claude, Some("custom[preview]"), &[preview]),
+            Some("custom[preview]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_prefers_an_exact_bracketed_id_before_context_normalization() {
+        let base = model("custom", "Custom");
+        let preview = model("custom[preview]", "Custom preview");
+        assert_eq!(
+            run_model(Kind::Claude, Some("custom[preview]"), &[base, preview]),
+            Some("custom[preview]".into())
+        );
+    }
 
     #[test]
     fn cached_catalogs_are_account_scoped_and_invalidated_together() {
