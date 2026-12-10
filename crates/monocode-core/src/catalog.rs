@@ -398,7 +398,6 @@ pub fn models_for(kind: Kind, account: &crate::accounts::Profile) -> Result<Vec<
 /// unavailable, allowing that harness to use its own default.
 pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Option<String> {
     if let Some(model) = current.and_then(|id| {
-        let suffix = id.find('[').map(|index| &id[index..]).unwrap_or("");
         available.iter().find_map(|model| {
             if !model_matches_id(kind, model, id) {
                 return None;
@@ -414,7 +413,7 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
                 })
                 .map(str::to_owned)
                 .unwrap_or_else(|| model.id.clone());
-            Some(format!("{normalized}{suffix}"))
+            Some(preserve_context(kind, id, normalized))
         })
     }) {
         return Some(model);
@@ -429,7 +428,17 @@ pub fn run_model(kind: Kind, current: Option<&str>, available: &[Model]) -> Opti
     if current.is_some_and(|id| known_foreign_model(kind, id)) {
         return None;
     }
-    current.and_then(|id| crate::store::native_model(id, kind.id()))
+    current.and_then(|id| {
+        crate::store::native_model(id, kind.id()).map(|model| preserve_context(kind, id, model))
+    })
+}
+
+fn preserve_context(kind: Kind, current: &str, model: String) -> String {
+    if kind == Kind::Claude && current.ends_with("[1m]") && !model.ends_with("[1m]") {
+        format!("{model}[1m]")
+    } else {
+        model
+    }
 }
 
 pub fn model_matches_id(kind: Kind, model: &Model, id: &str) -> bool {
@@ -1016,6 +1025,23 @@ mod tests {
         assert_eq!(
             run_model(Kind::Claude, Some("claude:opus-5-5[1m]"), &aliases),
             Some("claude-opus-5-5[1m]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_keeps_claude_context_when_catalog_is_empty() {
+        assert_eq!(
+            run_model(Kind::Claude, Some("claude:opus-5-5[1m]"), &[]),
+            Some("claude-opus-5-5[1m]".into())
+        );
+    }
+
+    #[test]
+    fn run_model_preserves_exact_catalog_ids_with_bracketed_suffixes() {
+        let preview = model("custom[preview]", "Custom preview");
+        assert_eq!(
+            run_model(Kind::Claude, Some("custom[preview]"), &[preview]),
+            Some("custom[preview]".into())
         );
     }
 
