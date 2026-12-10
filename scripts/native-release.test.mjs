@@ -33,6 +33,27 @@ test("all native architectures and installation types have isolated versioned UR
     assert.ok(artifact.url.includes("%20"));
   }
 });
+test("fork builds can select their own app, channel, targets and release URLs", () => {
+  const result = nativeManifest({
+    version: "0.16.0-preview.3",
+    assetBaseUrl:
+      "https://github.com/oskar-albers/monocode/releases/download/native-fork-v0.16.0-preview.3",
+    artifacts: artifacts.filter((a) => a.target.startsWith("darwin-")),
+    targets: ["darwin-aarch64-app", "darwin-x86_64-app"],
+    appId: "dev.oskaralbers.monocode.gpui",
+    channel: "native-preview-fork",
+  });
+  assert.equal(result.app_id, "dev.oskaralbers.monocode.gpui");
+  assert.equal(result.channel, "native-preview-fork");
+  assert.deepEqual(Object.keys(result.platforms).sort(), [
+    "darwin-aarch64-app",
+    "darwin-x86_64-app",
+  ]);
+  assert.equal(
+    result.platforms["darwin-aarch64-app"].url,
+    "https://github.com/oskar-albers/monocode/releases/download/native-fork-v0.16.0-preview.3/darwin-aarch64-app%20with%20spaces.bin",
+  );
+});
 test("a missing Intel Mac or Linux package prevents publishing the feed", () => {
   for (const target of nativeTargets) {
     assert.throws(

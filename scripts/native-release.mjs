@@ -12,15 +12,35 @@ export const nativeTargets = [
   "linux-x86_64-deb",
   "linux-x86_64-rpm",
 ];
-export function nativeManifest({ version, baseUrl, artifacts, notes = "" }) {
+export function nativeManifest({
+  version,
+  baseUrl,
+  assetBaseUrl,
+  artifacts,
+  targets = nativeTargets,
+  appId = "dev.usemono.gpui",
+  channel = "native-preview",
+  notes = "",
+}) {
   previewVersion(version);
-  const base = new URL(baseUrl);
+  const assetBase = assetBaseUrl ? new URL(assetBaseUrl) : null;
   if (
-    base.protocol !== "https:" ||
-    base.username ||
-    base.password ||
-    base.search ||
-    base.hash
+    assetBase &&
+    (assetBase.protocol !== "https:" ||
+      assetBase.username ||
+      assetBase.password ||
+      assetBase.search ||
+      assetBase.hash)
+  )
+    throw new Error("The native asset base must be an HTTPS URL without credentials, query or fragment");
+  const base = assetBase ? null : new URL(baseUrl);
+  if (
+    base &&
+    (base.protocol !== "https:" ||
+      base.username ||
+      base.password ||
+      base.search ||
+      base.hash)
   )
     throw new Error(
       "The native download base must be an HTTPS URL without credentials, query or fragment",
@@ -33,23 +53,25 @@ export function nativeManifest({ version, baseUrl, artifacts, notes = "" }) {
     )
       throw new Error("An artifact must be a plain filename");
     if (!artifact.target) continue;
-    if (!nativeTargets.includes(artifact.target) || platforms[artifact.target])
+    if (!targets.includes(artifact.target) || platforms[artifact.target])
       throw new Error(
         `Duplicate or unexpected native target: ${artifact.target}`,
       );
     if (!artifact.signature?.trim())
       throw new Error(`Missing signature for ${artifact.target}`);
     platforms[artifact.target] = {
-      url: `${base.href.replace(/\/$/, "")}/native-preview/${version}/${encodeURIComponent(artifact.filename)}`,
+      url: assetBase
+        ? `${assetBase.href.replace(/\/$/, "")}/${encodeURIComponent(artifact.filename)}`
+        : `${base.href.replace(/\/$/, "")}/native-preview/${version}/${encodeURIComponent(artifact.filename)}`,
       signature: artifact.signature.trim(),
     };
   }
-  for (const target of nativeTargets)
+  for (const target of targets)
     if (!platforms[target])
       throw new Error(`Missing native package: ${target}`);
   return {
-    app_id: "dev.usemono.gpui",
-    channel: "native-preview",
+    app_id: appId,
+    channel,
     version,
     notes,
     platforms,
@@ -105,6 +127,13 @@ export async function prepareNativeRelease(directory, env = process.env) {
   const manifest = nativeManifest({
     version,
     baseUrl: env.R2_PUBLIC_BASE_URL,
+    assetBaseUrl: env.NATIVE_RELEASE_ASSET_BASE_URL,
+    targets: (env.MONOCODE_NATIVE_TARGETS || nativeTargets.join(","))
+      .split(",")
+      .map((target) => target.trim())
+      .filter(Boolean),
+    appId: env.MONOCODE_NATIVE_APP_ID || "dev.usemono.gpui",
+    channel: env.MONOCODE_NATIVE_CHANNEL || "native-preview",
     artifacts: records,
     notes:
       env.NATIVE_RELEASE_NOTES ||

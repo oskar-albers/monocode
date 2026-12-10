@@ -1,6 +1,15 @@
 //! Offline publication check with the actual client verifier and embedded key.
 use monocode_core::app_update::{verify_feed, Config};
-use std::{env, fs, path::PathBuf};
+use std::{collections::BTreeSet, env, fs, path::PathBuf};
+
+const DEFAULT_TARGETS: &[&str] = &[
+    "darwin-aarch64-app",
+    "darwin-x86_64-app",
+    "windows-x86_64-nsis",
+    "linux-x86_64-appimage",
+    "linux-x86_64-deb",
+    "linux-x86_64-rpm",
+];
 
 fn verify() -> Result<(), String> {
     let directory = PathBuf::from(
@@ -11,13 +20,28 @@ fn verify() -> Result<(), String> {
     let key = env::var("TAURI_UPDATER_PUBKEY").map_err(|_| "Missing update public key")?;
     let expected =
         env::var("MONOCODE_NATIVE_VERSION").map_err(|_| "Missing native release version")?;
+    let expected_targets: BTreeSet<String> = env::var("MONOCODE_NATIVE_TARGETS")
+        .map(|targets| {
+            targets
+                .split(',')
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|_| {
+            DEFAULT_TARGETS
+                .iter()
+                .map(|target| target.to_string())
+                .collect()
+        });
     let config = Config::new(
         "https://offline.example.test/native-preview/latest.json",
         &key,
         "0.0.0-0",
     )?;
     let feed = fs::read(directory.join("latest.json")).map_err(|e| e.to_string())?;
-    let mut verified = 0;
+    let mut verified = BTreeSet::new();
     for file in fs::read_dir(&directory).map_err(|e| e.to_string())? {
         let file = file.map_err(|e| e.to_string())?;
         let name = file.file_name().to_string_lossy().to_string();
@@ -31,6 +55,11 @@ fn verify() -> Result<(), String> {
             let Some(target) = record["target"].as_str() else {
                 continue;
             };
+            if !expected_targets.contains(target) || !verified.insert(target.to_owned()) {
+                return Err(format!(
+                    "Unexpected or duplicate native update target: {target}"
+                ));
+            }
             let filename = record["filename"]
                 .as_str()
                 .ok_or("Missing package filename")?;
@@ -48,15 +77,14 @@ fn verify() -> Result<(), String> {
                 return Err("Signed feed version does not match the native release".into());
             }
             update.verify_file(&directory.join(filename))?;
-            verified += 1;
         }
     }
-    if verified != 6 {
+    if verified != expected_targets {
         return Err(format!(
-            "Expected six signed native update packages, verified {verified}"
+            "Expected targets {expected_targets:?}, verified {verified:?}"
         ));
     }
-    println!("Verified the native feed and all six updater packages with the client verifier.");
+    println!("Verified the signed native feed and all selected updater packages with the client verifier.");
     Ok(())
 }
 fn main() {

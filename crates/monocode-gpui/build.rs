@@ -7,6 +7,8 @@ fn main() {
         "MONOCODE_NATIVE_VERSION",
         "MONOCODE_NATIVE_UPDATER_ENDPOINT",
         "MONOCODE_NATIVE_UPDATER_PUBKEY",
+        "MONOCODE_NATIVE_APP_ID",
+        "MONOCODE_NATIVE_CHANNEL",
     ] {
         println!("cargo:rerun-if-env-changed={name}");
     }
