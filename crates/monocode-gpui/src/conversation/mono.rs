@@ -1437,9 +1437,29 @@ impl Conversation {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use monocode_core::{store::Store, transcript::Transcript};
+    use monocode_core::{accounts::Profile, store::Store, transcript::Transcript};
     use serde_json::json;
     use std::sync::Mutex;
+
+    #[gpui::test]
+    fn app_action_settings_uses_the_saved_account_before_session_settings_load(cx: &mut TestAppContext) {
+        let store = Store::open_monocode(Path::new(":memory:")).unwrap();
+        let session = store.create("claude", "/project").unwrap();
+        let saved = Settings {
+            account: Profile::new("saved-account", Path::new("/account-root")),
+            revision: 1,
+            ..Default::default()
+        };
+        store.save_agent_settings(session.id, &saved).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let view = cx.new(|cx| Conversation::new(session, store, cx));
+        view.update(cx, |view, _| {
+            view.settings.account = Profile::new("stale-memory-account", Path::new("/account-root"));
+        });
+
+        let resolved = view.read_with(cx, |view, cx| view.app_action_settings(cx).unwrap());
+        assert_eq!(resolved.account.id, "saved-account");
+    }
 
     #[gpui::test]
     fn long_reports_preserve_card_and_follow_up_positions(cx: &mut TestAppContext) {
