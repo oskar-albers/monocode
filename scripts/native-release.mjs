@@ -88,6 +88,7 @@ export async function prepareNativeRelease(directory, env = process.env) {
   directory = resolve(directory);
   const records = [];
   const files = [];
+  const signAll = env.MONOCODE_NATIVE_SIGN_ALL_ARTIFACTS === "1";
   const sign = async (filename) => {
     const result = spawnSync(
       process.execPath,
@@ -117,7 +118,7 @@ export async function prepareNativeRelease(directory, env = process.env) {
         throw new Error(`Duplicate native artifact: ${record.filename}`);
       const path = join(directory, record.filename);
       files.push(record.filename);
-      if (record.target) {
+      if (record.target || signAll) {
         record.signature = await sign(path);
         files.push(`${record.filename}.sig`);
       }

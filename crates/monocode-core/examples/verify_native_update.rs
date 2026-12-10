@@ -87,8 +87,28 @@ fn verify() -> Result<(), String> {
     println!("Verified the signed native feed and all selected updater packages with the client verifier.");
     Ok(())
 }
+
+fn verify_current_feed(path: PathBuf) -> Result<(), String> {
+    let key = env::var("TAURI_UPDATER_PUBKEY").map_err(|_| "Missing update public key")?;
+    let config = Config::new("https://offline.example.test/latest.json", &key, "0.0.0")?;
+    let feed = fs::read(path).map_err(|e| e.to_string())?;
+    let update = verify_feed(&feed, &config, "darwin-aarch64-app")?
+        .ok_or("The signed feed does not contain a newer native update")?;
+    println!("{}", update.version);
+    Ok(())
+}
+
 fn main() {
-    if let Err(error) = verify() {
+    let mut args = env::args_os().skip(1);
+    let result = if args.next().is_some_and(|arg| arg == "--feed-only") {
+        args.next()
+            .map(PathBuf::from)
+            .ok_or_else(|| "Expected a signed feed path".to_owned())
+            .and_then(verify_current_feed)
+    } else {
+        verify()
+    };
+    if let Err(error) = result {
         eprintln!("{error}");
         std::process::exit(1);
     }

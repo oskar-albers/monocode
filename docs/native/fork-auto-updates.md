@@ -1,63 +1,63 @@
 # Fork native auto-updates
 
-The fork's native app uses its own Minisign key, app ID, channel, and GitHub
-release feed. The fork workflow runs only for `oskar-albers/monocode` on `main`.
-It publishes an arm64 macOS preview release after each push and refreshes the
-`native-fork-latest` release's signed `latest.json` asset.
+Fork releases are built and published from a local Apple silicon Mac. GitHub
+Actions are not used. The publisher builds an ad-hoc signed app, signs the DMG,
+update archives, and feed with the fork's Minisign key, uploads versioned assets
+to `oskar-albers/monocode`, then updates the `native-fork-latest` feed asset.
+It also builds Intel packages when Rosetta can run an Intel binary. Each
+architecture uses its own staging directory.
 
-## Configure update signing
+## Set up the signing key
 
-Generate a Minisign-compatible keypair with the installed Tauri CLI on your own
-machine:
-
-```sh
-npm run tauri -- signer generate -w "$PWD/monocode-fork.key"
-```
-
-This creates `monocode-fork.key` and `monocode-fork.key.pub`. Keep the `.key`
-file private. `monocode-fork.key.pub` is the public key file; its complete
-contents go in `TAURI_UPDATER_PUBKEY`. You can commit the `.pub` file for
-reference, but the workflow uses the repository secret. Add these values to
-the `oskar-albers/monocode` repository secrets:
+Generate a Minisign-compatible keypair outside the repository:
 
 ```sh
-gh secret set TAURI_SIGNING_PRIVATE_KEY < monocode-fork.key
-gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-gh secret set TAURI_UPDATER_PUBKEY < monocode-fork.key.pub
+npm run tauri -- signer generate -w ~/.monocode-fork.key
 ```
 
-Enter the key's passphrase when prompted for `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-`TAURI_UPDATER_PUBKEY` is the public key's complete `.pub` file contents.
+The private key is `~/.monocode-fork.key`; the public key is
+`~/.monocode-fork.key.pub`. Keep the private key and its passphrase private.
+The public key goes in the local environment as `TAURI_UPDATER_PUBKEY`; it does
+not need to be committed. No Apple Developer account or Apple secrets are used.
 
-The existing macOS package flow also requires Apple distribution credentials
-for signing and notarization. Add these repository secrets if you want downloads
-to pass Gatekeeper without manual approval:
+## Publish a release
+
+Update the fork's `main` branch, choose a preview version newer than the version
+in the current signed feed, then set the local signing environment and publish:
 
 ```sh
-gh secret set APPLE_SIGNING_IDENTITY
-base64 < developer-id-certificate.p12 | tr -d '\n' > developer-id-certificate.p12.base64
-gh secret set APPLE_CERTIFICATE < developer-id-certificate.p12.base64
-gh secret set APPLE_CERTIFICATE_PASSWORD
-gh secret set APPLE_API_KEY_P8 < AuthKey_XXXXXXXXXX.p8
-gh secret set APPLE_API_KEY
-gh secret set APPLE_API_ISSUER
+git fetch oskar-albers main
+git switch main
+git pull --ff-only oskar-albers main
+export MONOCODE_NATIVE_VERSION=0.16.0-preview.1
+export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.monocode-fork.key)"
+export TAURI_UPDATER_PUBKEY="$(cat ~/.monocode-fork.key.pub)"
+read -s "TAURI_SIGNING_PRIVATE_KEY_PASSWORD?Key passphrase: "
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+npm run native:publish
+unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_UPDATER_PUBKEY
 ```
 
-`APPLE_CERTIFICATE` is the base64 encoding of a Developer ID Application
-certificate exported as PKCS#12. The other Apple values come from the Apple
-Developer account used for notarization. Do not commit any private key,
-certificate, or password.
+The script rejects a version equal to or older than the currently signed feed.
+It uploads all versioned release assets before changing the mutable feed. It
+refuses to replace an existing package or feed asset unless requested
+explicitly:
 
-## Install the first fork release
+```sh
+npm run native:publish -- --replace-assets
+```
 
-An already installed fork build cannot switch itself from the upstream app ID,
-channel, and verification key. After the first successful workflow run, download
-the arm64 `.dmg` from its `native-fork-v...` GitHub Release, install
-`Monocode Native.app` once, and launch it. That build then polls the fork's
-`native-fork-latest/latest.json` feed for signed updates.
+The flag permits replacing colliding assets; the signed-feed version guard
+still applies. The script does not print or store the signing values.
 
-Without Apple signing and notarization credentials, the existing packager cannot
-produce the public macOS release. A locally signed or ad hoc signed app is not
-notarized and macOS Gatekeeper may block it; users would need to approve or
-remove quarantine manually. This workflow intentionally uses the existing
-Developer ID signing and notarization path.
+The DMG and app are ad-hoc signed, not notarized. On first install, download the
+DMG from the `native-fork-v...` release, control-click `Monocode Native.app`,
+choose **Open**, and confirm. The app clears quarantine from a downloaded update
+bundle only after the Minisign package verification succeeds. The existing
+upstream channel continues to require its code signature and Gatekeeper checks.
+
+An already installed fork build cannot switch from the old app ID, channel, and
+verification key by updating itself. Install the first fork release manually;
+that build then polls the fork's
+`https://github.com/oskar-albers/monocode/releases/download/native-fork-latest/latest.json`
+feed.

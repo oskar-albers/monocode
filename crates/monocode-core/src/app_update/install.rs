@@ -5,6 +5,26 @@ use std::path::Component;
 use std::path::Path;
 use std::{fs, process::Command};
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MacInstallCheck {
+    CodeSignature,
+    Gatekeeper,
+    ClearQuarantine,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_install_checks(channel: &str) -> [MacInstallCheck; 2] {
+    if channel == "native-preview-fork" {
+        [
+            MacInstallCheck::CodeSignature,
+            MacInstallCheck::ClearQuarantine,
+        ]
+    } else {
+        [MacInstallCheck::CodeSignature, MacInstallCheck::Gatekeeper]
+    }
+}
+
 pub(super) fn install(
     update: &Update,
     download: Download,
@@ -193,18 +213,23 @@ fn install_mac(update: &Update, package: &Path, target: &Path) -> Result<Install
             return Err("The downloaded app has a different identity or version".into());
         }
     }
-    success(
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(&prepared),
-        "The downloaded app signature is invalid",
-    )?;
-    success(
-        Command::new("/usr/sbin/spctl")
-            .args(["--assess", "--type", "execute"])
-            .arg(&prepared),
-        "macOS did not approve the downloaded app",
-    )?;
+    for check in mac_install_checks(super::CHANNEL) {
+        match check {
+            MacInstallCheck::CodeSignature => success(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(&prepared),
+                "The downloaded app signature is invalid",
+            )?,
+            MacInstallCheck::Gatekeeper => success(
+                Command::new("/usr/sbin/spctl")
+                    .args(["--assess", "--type", "execute"])
+                    .arg(&prepared),
+                "macOS did not approve the downloaded app",
+            )?,
+            MacInstallCheck::ClearQuarantine => clear_quarantine(&prepared)?,
+        }
+    }
     if authorize {
         // Pass paths as quoted shell data, then quote the complete command as
         // an AppleScript string. Never interpolate an unescaped app path.
@@ -238,9 +263,53 @@ fn install_mac(update: &Update, package: &Path, target: &Path) -> Result<Install
     ))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn clear_quarantine(app: &Path) -> Result<(), String> {
+    let check = Command::new("/usr/bin/xattr")
+        .args(["-p", "com.apple.quarantine"])
+        .arg(app)
+        .output()
+        .map_err(|e| format!("Could not inspect app quarantine: {e}"))?;
+    if check.status.success() {
+        success(
+            Command::new("/usr/bin/xattr")
+                .args(["-dr", "com.apple.quarantine"])
+                .arg(app),
+            "Could not clear app quarantine",
+        )
+    } else if String::from_utf8_lossy(&check.stderr).contains("No such xattr") {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not inspect app quarantine: {}",
+            String::from_utf8_lossy(&check.stderr).trim()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_updates_verify_bundle_integrity_then_clear_quarantine_without_gatekeeper() {
+        assert_eq!(
+            mac_install_checks("native-preview-fork"),
+            [
+                MacInstallCheck::CodeSignature,
+                MacInstallCheck::ClearQuarantine
+            ]
+        );
+    }
+
+    #[test]
+    fn upstream_updates_keep_gatekeeper_assessment() {
+        assert_eq!(
+            mac_install_checks("native-preview"),
+            [MacInstallCheck::CodeSignature, MacInstallCheck::Gatekeeper]
+        );
+    }
+
     #[test]
     fn app_archives_preserve_files_and_refuse_other_roots_and_links() {
         fn archive(path: &Path, name: &str, symlink: bool) {
