@@ -36,6 +36,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const name = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
+if (process.env.NATIVE_TEST_CALLS) fs.appendFileSync(process.env.NATIVE_TEST_CALLS, JSON.stringify({ name, args }) + '\\n');
+if (name === 'spctl' && process.env.NATIVE_TEST_FAIL_SPCTL) process.exit(1);
+if (name === 'xcrun' && args[0] === 'notarytool' && process.env.NATIVE_TEST_FAIL_NOTARY) process.exit(1);
 if (name === 'uname') console.log('Darwin');
 if (name === 'lipo') console.log('arm64');
 if (name === 'ditto') {
@@ -83,6 +86,10 @@ if (name === 'xcrun' && args[0] === 'stapler' && process.env.NATIVE_TEST_STAPLER
       APPLE_API_ISSUER: "fixture-issuer",
       NATIVE_TEST_STAPLER_MODE: "",
       NATIVE_TEST_STAPLER_STATE: join(directory, "stapler-state"),
+      NATIVE_TEST_CALLS: join(directory, "native-calls.jsonl"),
+      MONOCODE_NATIVE_CHANNEL: "",
+      NATIVE_TEST_FAIL_SPCTL: "",
+      NATIVE_TEST_FAIL_NOTARY: "",
       // A sparse executable exposes image estimates based on allocated blocks.
       NATIVE_TEST_SPARSE_DMG_BYTES: String(128 * 1024 * 1024),
       NATIVE_TEST_HDIUTIL_ARGS: join(directory, "hdiutil-args.json"),
@@ -233,5 +240,29 @@ if (name === 'xcrun' && args[0] === 'stapler' && process.env.NATIVE_TEST_STAPLER
         }),
       /Apple did not accept/,
     );
+
+    await t.test("fork packages are ad-hoc signed without Gatekeeper or notarization", async () => {
+      process.env.MONOCODE_NATIVE_CHANNEL = "native-preview-fork";
+      delete process.env.APPLE_SIGNING_IDENTITY;
+      process.env.NATIVE_TEST_FAIL_SPCTL = "1";
+      process.env.NATIVE_TEST_FAIL_NOTARY = "1";
+      await writeFile(process.env.NATIVE_TEST_CALLS, "");
+      const artifacts = await packageNative({
+        kind: "macos",
+        binary,
+        out: join(directory, "fork-output"),
+        version: "0.16.0-preview.3",
+        arch: "aarch64",
+      });
+      assert.equal(artifacts.length, 2);
+      const calls = (await readFile(process.env.NATIVE_TEST_CALLS, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.ok(calls.some(({ name, args }) => name === "codesign" && args.includes("--verify")));
+      assert.ok(calls.some(({ name, args }) => name === "codesign" && args.includes("-") && args.includes("--sign")));
+      assert.ok(!calls.some(({ name }) => name === "spctl"));
+      assert.ok(!calls.some(({ name, args }) => name === "xcrun" && args[0] === "notarytool"));
+    });
   },
 );

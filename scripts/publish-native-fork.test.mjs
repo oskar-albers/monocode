@@ -1,0 +1,218 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { test } from "node:test";
+import {
+  acquirePublishLock,
+  publishNativeAssets,
+  replaceFeedAsset,
+} from "./publish-native-fork.mjs";
+
+test("uploads all release assets before replacing the mutable feed", async () => {
+  const calls = [];
+  await publishNativeAssets({
+    version: "0.16.0-preview.4",
+    currentVersion: "0.16.0-preview.3",
+    replaceAssets: false,
+    assetCollisions: [],
+    uploadPackages: async ({ clobber }) => calls.push(["packages", clobber]),
+    uploadFeed: async () => {
+      calls.push(["feed-upload", false]);
+      return "new-feed";
+    },
+    readCurrentVersion: async () => "0.16.0-preview.3",
+    swapFeed: async (asset) => calls.push(["feed-swap", asset]),
+  });
+  assert.deepEqual(calls, [
+    ["packages", false],
+    ["feed-upload", false],
+    ["feed-swap", "new-feed"],
+  ]);
+});
+
+test("failed temporary feed upload leaves the live feed untouched", async () => {
+  const liveFeed = { id: 17, name: "latest.json", version: "0.16.0-preview.3" };
+  const changes = [];
+  await assert.rejects(
+    replaceFeedAsset({
+      currentAsset: liveFeed,
+      uploadTemporary: async () => {
+        throw new Error("upload failed");
+      },
+      renameAsset: async (...args) => changes.push(["rename", ...args]),
+      deleteAsset: async (...args) => changes.push(["delete", ...args]),
+      temporaryName: "latest-next.json",
+      backupName: "latest-backup.json",
+    }),
+    /upload failed/,
+  );
+  assert.deepEqual(liveFeed, {
+    id: 17,
+    name: "latest.json",
+    version: "0.16.0-preview.3",
+  });
+  assert.deepEqual(changes, []);
+});
+
+test("switches to the staged feed before deleting the previous asset", async () => {
+  const assets = new Map([
+    [17, { id: 17, name: "latest.json" }],
+    [18, { id: 18, name: "latest-next.json" }],
+  ]);
+  const changes = [];
+  await replaceFeedAsset({
+    currentAsset: assets.get(17),
+    newAsset: assets.get(18),
+    renameAsset: async (id, name) => {
+      changes.push(["rename", id, name]);
+      assets.get(id).name = name;
+    },
+    deleteAsset: async (id) => {
+      changes.push(["delete", id]);
+      assets.delete(id);
+    },
+    backupName: "latest-backup.json",
+  });
+  assert.deepEqual(changes, [
+    ["rename", 17, "latest-backup.json"],
+    ["rename", 18, "latest.json"],
+    ["delete", 17],
+  ]);
+  assert.equal(assets.get(18)?.name, "latest.json");
+  assert.equal(assets.has(17), false);
+});
+
+test("restores the live feed if renaming it to a backup reports an error", async () => {
+  const assets = new Map([
+    [17, { id: 17, name: "latest.json" }],
+    [18, { id: 18, name: "latest-next.json" }],
+  ]);
+  let firstRename = true;
+  await assert.rejects(
+    replaceFeedAsset({
+      currentAsset: assets.get(17),
+      newAsset: assets.get(18),
+      renameAsset: async (id, name) => {
+        assets.get(id).name = name;
+        if (firstRename) {
+          firstRename = false;
+          throw new Error("lost response");
+        }
+      },
+      deleteAsset: async (id) => assets.delete(id),
+      backupName: "latest-backup.json",
+    }),
+    /lost response/,
+  );
+  assert.equal(assets.get(17)?.name, "latest.json");
+  assert.equal(assets.has(18), false);
+});
+
+test("a remote feed change after staging aborts before the feed swap", async () => {
+  const calls = [];
+  await assert.rejects(
+    publishNativeAssets({
+      version: "0.16.0-preview.4",
+      currentVersion: "0.16.0-preview.2",
+      uploadPackages: async () => calls.push("packages"),
+      uploadFeed: async () => {
+        calls.push("stage-feed");
+        return "new-feed";
+      },
+      readCurrentVersion: async () => {
+        calls.push("read-feed");
+        return "0.16.0-preview.3";
+      },
+      swapFeed: async () => calls.push("swap-feed"),
+    }),
+    /feed changed during publish/,
+  );
+  assert.deepEqual(calls, ["packages", "stage-feed", "read-feed"]);
+});
+
+test("local publish lock refuses overlapping publishers", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "native-publish-lock-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const lockPath = join(directory, "publish.lock");
+  const release = await acquirePublishLock(lockPath);
+  await assert.rejects(acquirePublishLock(lockPath), /already in progress/);
+  await release();
+  const releaseAgain = await acquirePublishLock(lockPath);
+  await releaseAgain();
+});
+
+test("NODE_DEBUG child_process never logs update signing secrets", () => {
+  const moduleUrl = new URL("./publish-native-fork.mjs", import.meta.url).href;
+  const script = `
+    import { run } from ${JSON.stringify(moduleUrl)};
+    run(process.execPath, ["-e", "process.stdout.write('child-ok')"], {
+      ...process.env,
+      TAURI_SIGNING_PRIVATE_KEY: "PRIVATE_KEY_SENTINEL",
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "PRIVATE_PASSWORD_SENTINEL",
+    });
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      encoding: "utf8",
+      env: { ...process.env, NODE_DEBUG: "child_process" },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /child-ok/);
+  assert.doesNotMatch(result.stderr, /PRIVATE_(?:KEY|PASSWORD)_SENTINEL/);
+});
+
+test("does not publish an equal or older version", async () => {
+  for (const version of ["0.16.0-preview.2", "0.16.0-preview.10"]) {
+    const calls = [];
+    await assert.rejects(
+      publishNativeAssets({
+        version,
+        currentVersion: "0.16.0-preview.10",
+        uploadPackages: async () => calls.push("packages"),
+        uploadFeed: async () => calls.push("feed"),
+      }),
+      /must be newer than the current feed version/,
+    );
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("rechecks the signed feed after package uploads before moving its pointer", async () => {
+  const calls = [];
+  await assert.rejects(
+    publishNativeAssets({
+      version: "0.16.0-preview.4",
+      currentVersion: "0.16.0-preview.2",
+      uploadPackages: async () => calls.push("packages"),
+      readCurrentVersion: async () => {
+        calls.push("read-feed");
+        return "0.16.0-preview.3";
+      },
+      uploadFeed: async () => {
+        calls.push("stage-feed");
+        return "new-feed";
+      },
+      swapFeed: async () => calls.push("swap-feed"),
+    }),
+    /feed changed during publish/,
+  );
+  assert.deepEqual(calls, ["packages", "stage-feed", "read-feed"]);
+});
+
+test("refuses existing assets unless replacement is explicit", async () => {
+  await assert.rejects(
+    publishNativeAssets({
+      version: "0.16.0-preview.4",
+      currentVersion: "0.16.0-preview.3",
+      assetCollisions: ["MonocodeNative.tar.gz"],
+      uploadPackages: async () => assert.fail("must stop before upload"),
+      uploadFeed: async () => assert.fail("must not stage feed"),
+    }),
+    /--replace-assets/,
+  );
+});

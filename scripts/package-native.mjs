@@ -152,6 +152,7 @@ export async function packageNative({
     return join(out, filename);
   };
   if (kind === "macos") {
+    const forkRelease = process.env.MONOCODE_NATIVE_CHANNEL === "native-preview-fork";
     const expectedArch = arch === "aarch64" ? "arm64" : "x86_64";
     const actualArch = run("lipo", ["-archs", binary], {
       encoding: "utf8",
@@ -171,15 +172,17 @@ export async function packageNative({
       {
         env: {
           ...process.env,
-          MONOCODE_NATIVE_SIGNING_IDENTITY:
-            process.env.APPLE_SIGNING_IDENTITY || "",
+          MONOCODE_NATIVE_SIGNING_IDENTITY: forkRelease
+            ? "-"
+            : process.env.APPLE_SIGNING_IDENTITY || "",
         },
       },
     );
     const app = join(dirname(binary), "Monocode Native.app");
     if (
-      !process.env.APPLE_SIGNING_IDENTITY ||
-      process.env.APPLE_SIGNING_IDENTITY === "-"
+      !forkRelease &&
+      (!process.env.APPLE_SIGNING_IDENTITY ||
+        process.env.APPLE_SIGNING_IDENTITY === "-")
     )
       throw new Error(
         "Public previews require a Developer ID signing identity",
@@ -213,10 +216,12 @@ export async function packageNative({
       }
     };
     const zip = join(work, "notarize.zip");
-    run("ditto", ["-c", "-k", "--keepParent", app, zip]);
-    await submit(zip, app);
     run("codesign", ["--verify", "--deep", "--strict", app]);
-    run("spctl", ["--assess", "--type", "execute", app]);
+    if (!forkRelease) {
+      run("ditto", ["-c", "-k", "--keepParent", app, zip]);
+      await submit(zip, app);
+      run("spctl", ["--assess", "--type", "execute", app]);
+    }
     const name = arch === "aarch64" ? "aarch64" : "x64";
     const archive = add(
       `MonocodeNative_${version}_${name}.app.tar.gz`,
@@ -247,13 +252,17 @@ export async function packageNative({
       `${imageSizeMiB}m`,
       dmg,
     ]);
-    run("codesign", [
-      "--sign",
-      process.env.APPLE_SIGNING_IDENTITY,
-      "--timestamp",
-      dmg,
-    ]);
-    await submit(dmg, dmg);
+    if (forkRelease) {
+      run("codesign", ["--force", "--sign", "-", dmg]);
+    } else {
+      run("codesign", [
+        "--sign",
+        process.env.APPLE_SIGNING_IDENTITY,
+        "--timestamp",
+        dmg,
+      ]);
+      await submit(dmg, dmg);
+    }
   } else if (kind === "linux") {
     const debRoot = join(work, "deb");
     await linuxTree(debRoot, binary, "deb");

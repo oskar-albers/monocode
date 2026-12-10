@@ -1,8 +1,13 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFile, readdir, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { previewVersion } from "./package-native.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const signerHelper = fileURLToPath(
+  new URL("./sign-native-artifact.mjs", import.meta.url),
+);
 
 export const nativeTargets = [
   "darwin-aarch64-app",
@@ -12,15 +17,71 @@ export const nativeTargets = [
   "linux-x86_64-deb",
   "linux-x86_64-rpm",
 ];
-export function nativeManifest({ version, baseUrl, artifacts, notes = "" }) {
+
+export function runSigningCommand(command, args, env) {
+  const safeEnv = { ...env };
+  delete safeEnv.TAURI_SIGNING_PRIVATE_KEY;
+  delete safeEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+  delete safeEnv.NODE_DEBUG;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [signerHelper, command, ...args], {
+      cwd: root,
+      env: safeEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on("data", (chunk) => stdout.push(chunk));
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.on("error", reject);
+    child.on("close", (status) =>
+      resolve({
+        status: status ?? 1,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      }),
+    );
+    child.stdin.end(
+      JSON.stringify({
+        TAURI_SIGNING_PRIVATE_KEY: env.TAURI_SIGNING_PRIVATE_KEY,
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+          env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+      }),
+    );
+  });
+}
+
+export function nativeManifest({
+  version,
+  baseUrl,
+  assetBaseUrl,
+  artifacts,
+  targets = nativeTargets,
+  appId = "dev.usemono.gpui",
+  channel = "native-preview",
+  notes = "",
+}) {
   previewVersion(version);
-  const base = new URL(baseUrl);
+  const assetBase = assetBaseUrl ? new URL(assetBaseUrl) : null;
   if (
-    base.protocol !== "https:" ||
-    base.username ||
-    base.password ||
-    base.search ||
-    base.hash
+    assetBase &&
+    (assetBase.protocol !== "https:" ||
+      assetBase.username ||
+      assetBase.password ||
+      assetBase.search ||
+      assetBase.hash)
+  )
+    throw new Error(
+      "The native asset base must be an HTTPS URL without credentials, query or fragment",
+    );
+  const base = assetBase ? null : new URL(baseUrl);
+  if (
+    base &&
+    (base.protocol !== "https:" ||
+      base.username ||
+      base.password ||
+      base.search ||
+      base.hash)
   )
     throw new Error(
       "The native download base must be an HTTPS URL without credentials, query or fragment",
@@ -33,23 +94,25 @@ export function nativeManifest({ version, baseUrl, artifacts, notes = "" }) {
     )
       throw new Error("An artifact must be a plain filename");
     if (!artifact.target) continue;
-    if (!nativeTargets.includes(artifact.target) || platforms[artifact.target])
+    if (!targets.includes(artifact.target) || platforms[artifact.target])
       throw new Error(
         `Duplicate or unexpected native target: ${artifact.target}`,
       );
     if (!artifact.signature?.trim())
       throw new Error(`Missing signature for ${artifact.target}`);
     platforms[artifact.target] = {
-      url: `${base.href.replace(/\/$/, "")}/native-preview/${version}/${encodeURIComponent(artifact.filename)}`,
+      url: assetBase
+        ? `${assetBase.href.replace(/\/$/, "")}/${encodeURIComponent(artifact.filename)}`
+        : `${base.href.replace(/\/$/, "")}/native-preview/${version}/${encodeURIComponent(artifact.filename)}`,
       signature: artifact.signature.trim(),
     };
   }
-  for (const target of nativeTargets)
+  for (const target of targets)
     if (!platforms[target])
       throw new Error(`Missing native package: ${target}`);
   return {
-    app_id: "dev.usemono.gpui",
-    channel: "native-preview",
+    app_id: appId,
+    channel,
     version,
     notes,
     platforms,
@@ -66,15 +129,12 @@ export async function prepareNativeRelease(directory, env = process.env) {
   directory = resolve(directory);
   const records = [];
   const files = [];
+  const signAll = env.MONOCODE_NATIVE_SIGN_ALL_ARTIFACTS === "1";
   const sign = async (filename) => {
-    const result = spawnSync(
+    const result = await runSigningCommand(
       process.execPath,
       ["node_modules/@tauri-apps/cli/tauri.js", "signer", "sign", filename],
-      {
-        env: { ...env, CI: "true" },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      },
+      { ...env, CI: "true" },
     );
     if (result.error || result.status !== 0)
       throw new Error(`Could not sign ${basename(filename)}`);
@@ -95,7 +155,7 @@ export async function prepareNativeRelease(directory, env = process.env) {
         throw new Error(`Duplicate native artifact: ${record.filename}`);
       const path = join(directory, record.filename);
       files.push(record.filename);
-      if (record.target) {
+      if (record.target || signAll) {
         record.signature = await sign(path);
         files.push(`${record.filename}.sig`);
       }
@@ -105,6 +165,13 @@ export async function prepareNativeRelease(directory, env = process.env) {
   const manifest = nativeManifest({
     version,
     baseUrl: env.R2_PUBLIC_BASE_URL,
+    assetBaseUrl: env.NATIVE_RELEASE_ASSET_BASE_URL,
+    targets: (env.MONOCODE_NATIVE_TARGETS || nativeTargets.join(","))
+      .split(",")
+      .map((target) => target.trim())
+      .filter(Boolean),
+    appId: env.MONOCODE_NATIVE_APP_ID || "dev.usemono.gpui",
+    channel: env.MONOCODE_NATIVE_CHANNEL || "native-preview",
     artifacts: records,
     notes:
       env.NATIVE_RELEASE_NOTES ||
