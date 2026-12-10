@@ -39,16 +39,17 @@ unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_UPDATER
 ```
 
 The script rejects a version equal to or older than the currently signed feed.
-It uploads all versioned release assets before changing the mutable feed. It
-refuses to replace an existing package or feed asset unless requested
-explicitly:
+It uploads all versioned release assets first. The signed feed is staged under
+a unique asset name, then swapped into `latest.json` only after upload and a
+fresh version check. Existing versioned package assets require explicit
+replacement:
 
 ```sh
 npm run native:publish -- --replace-assets
 ```
 
-The flag permits replacing colliding assets; the signed-feed version guard
-still applies. The script does not print or store the signing values.
+The flag permits replacing colliding package assets; the signed-feed version
+guard still applies. The script does not print or store the signing values.
 
 The DMG and app are ad-hoc signed, not notarized. On first install, download the
 DMG from the `native-fork-v...` release, control-click `Monocode Native.app`,

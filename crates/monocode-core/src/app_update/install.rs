@@ -5,7 +5,7 @@ use std::path::Component;
 use std::path::Path;
 use std::{fs, process::Command};
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MacInstallCheck {
     CodeSignature,
@@ -13,7 +13,7 @@ enum MacInstallCheck {
     ClearQuarantine,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn mac_install_checks(channel: &str) -> [MacInstallCheck; 2] {
     if channel == "native-preview-fork" {
         [
@@ -263,7 +263,7 @@ fn install_mac(update: &Update, package: &Path, target: &Path) -> Result<Install
     ))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn clear_quarantine(app: &Path) -> Result<(), String> {
     let check = Command::new("/usr/bin/xattr")
         .args(["-p", "com.apple.quarantine"])
@@ -292,6 +292,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quarantine_helper_is_compiled_only_on_macos() {
+        let source = include_str!("install.rs");
+        let helper_line = source
+            .lines()
+            .position(|line| line.starts_with("fn clear_quarantine"))
+            .unwrap();
+        assert_eq!(
+            source.lines().nth(helper_line - 1).map(str::trim),
+            Some("#[cfg(target_os = \"macos\")]")
+        );
+        let fork_test_line = source
+            .lines()
+            .position(|line| {
+                line.trim_start()
+                    .starts_with("fn fork_updates_verify_bundle_integrity")
+            })
+            .unwrap();
+        assert_eq!(
+            source.lines().nth(fork_test_line - 2).map(str::trim),
+            Some("#[cfg(target_os = \"macos\")]")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn fork_updates_verify_bundle_integrity_then_clear_quarantine_without_gatekeeper() {
         assert_eq!(
             mac_install_checks("native-preview-fork"),
@@ -302,6 +327,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn upstream_updates_keep_gatekeeper_assessment() {
         assert_eq!(

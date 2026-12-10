@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { nativeManifest, nativeTargets } from "./native-release.mjs";
 import { previewVersion } from "./package-native.mjs";
 
@@ -106,4 +107,37 @@ test("production tags and insecure download bases cannot create native releases"
 test("preview sequence fits native Windows version resources", () => {
   assert.equal(previewVersion("0.16.0-preview.12").windows, "0.16.0.12");
   assert.throws(() => previewVersion("0.16.0-preview.65536"));
+});
+
+test("the signer receives keys without NODE_DEBUG logging them", () => {
+  const moduleUrl = new URL("./native-release.mjs", import.meta.url).href;
+  const script = `
+    import { runSigningCommand } from ${JSON.stringify(moduleUrl)};
+    const result = await runSigningCommand(
+      process.execPath,
+      [
+        "-e",
+        "if (!process.env.TAURI_SIGNING_PRIVATE_KEY || !process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) process.exit(1)",
+      ],
+      {
+        ...process.env,
+        NODE_DEBUG: "child_process",
+        TAURI_SIGNING_PRIVATE_KEY: "PRIVATE_KEY_SENTINEL",
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "PRIVATE_PASSWORD_SENTINEL",
+      },
+    );
+    if (result.status !== 0) process.exit(result.status ?? 1);
+    process.stdout.write("signer-ok");
+  `;
+  const result = spawnSync(
+    process.execPath,
+    ["--input-type=module", "-e", script],
+    {
+      encoding: "utf8",
+      env: { ...process.env, NODE_DEBUG: "child_process" },
+    },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, "signer-ok");
+  assert.doesNotMatch(result.stderr, /PRIVATE_(?:KEY|PASSWORD)_SENTINEL/);
 });

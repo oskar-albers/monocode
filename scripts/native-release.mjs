@@ -1,8 +1,13 @@
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { readFile, readdir, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { previewVersion } from "./package-native.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const signerHelper = fileURLToPath(
+  new URL("./sign-native-artifact.mjs", import.meta.url),
+);
 
 export const nativeTargets = [
   "darwin-aarch64-app",
@@ -12,6 +17,40 @@ export const nativeTargets = [
   "linux-x86_64-deb",
   "linux-x86_64-rpm",
 ];
+
+export function runSigningCommand(command, args, env) {
+  const safeEnv = { ...env };
+  delete safeEnv.TAURI_SIGNING_PRIVATE_KEY;
+  delete safeEnv.TAURI_SIGNING_PRIVATE_KEY_PASSWORD;
+  delete safeEnv.NODE_DEBUG;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [signerHelper, command, ...args], {
+      cwd: root,
+      env: safeEnv,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on("data", (chunk) => stdout.push(chunk));
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.on("error", reject);
+    child.on("close", (status) =>
+      resolve({
+        status: status ?? 1,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      }),
+    );
+    child.stdin.end(
+      JSON.stringify({
+        TAURI_SIGNING_PRIVATE_KEY: env.TAURI_SIGNING_PRIVATE_KEY,
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+          env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+      }),
+    );
+  });
+}
+
 export function nativeManifest({
   version,
   baseUrl,
@@ -32,7 +71,9 @@ export function nativeManifest({
       assetBase.search ||
       assetBase.hash)
   )
-    throw new Error("The native asset base must be an HTTPS URL without credentials, query or fragment");
+    throw new Error(
+      "The native asset base must be an HTTPS URL without credentials, query or fragment",
+    );
   const base = assetBase ? null : new URL(baseUrl);
   if (
     base &&
@@ -90,14 +131,10 @@ export async function prepareNativeRelease(directory, env = process.env) {
   const files = [];
   const signAll = env.MONOCODE_NATIVE_SIGN_ALL_ARTIFACTS === "1";
   const sign = async (filename) => {
-    const result = spawnSync(
+    const result = await runSigningCommand(
       process.execPath,
       ["node_modules/@tauri-apps/cli/tauri.js", "signer", "sign", filename],
-      {
-        env: { ...env, CI: "true" },
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      },
+      { ...env, CI: "true" },
     );
     if (result.error || result.status !== 0)
       throw new Error(`Could not sign ${basename(filename)}`);

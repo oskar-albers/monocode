@@ -1,5 +1,15 @@
 import { spawnSync } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  cp,
+  copyFile,
+  mkdir,
+  mkdtemp,
+  open,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,6 +23,10 @@ const appId = "dev.oskaralbers.monocode.gpui";
 const channel = "native-preview-fork";
 const feedTag = "native-fork-latest";
 const feedUrl = `https://github.com/${repo}/releases/download/${feedTag}/latest.json`;
+const signingVariables = [
+  "TAURI_SIGNING_PRIVATE_KEY",
+  "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+];
 
 function versionParts(value) {
   previewVersion(value);
@@ -31,7 +45,74 @@ export function assertNewerVersion(version, currentVersion) {
     comparison === next.length ||
     next[comparison] <= current[comparison]
   )
-    throw new Error(`Release ${version} must be newer than the current feed version ${currentVersion}`);
+    throw new Error(
+      `Release ${version} must be newer than the current feed version ${currentVersion}`,
+    );
+}
+
+export async function acquirePublishLock(path) {
+  let handle;
+  try {
+    handle = await open(path, "wx", 0o600);
+  } catch (error) {
+    if (error.code === "EEXIST")
+      throw new Error("A native fork publish is already in progress");
+    throw error;
+  }
+  try {
+    await handle.writeFile(`${process.pid}\n`);
+  } catch (error) {
+    await handle.close();
+    await rm(path, { force: true });
+    throw error;
+  }
+  return async () => {
+    await handle.close();
+    await rm(path, { force: true });
+  };
+}
+
+export async function replaceFeedAsset({
+  uploadTemporary,
+  newAsset,
+  currentAsset,
+  renameAsset,
+  deleteAsset,
+  temporaryName,
+  backupName,
+}) {
+  const stagedAsset = newAsset ?? (await uploadTemporary(temporaryName));
+  if (currentAsset) {
+    try {
+      await renameAsset(currentAsset.id, backupName);
+    } catch (error) {
+      try {
+        await renameAsset(currentAsset.id, "latest.json");
+      } catch (rollbackError) {
+        throw new Error(
+          `Could not preserve the current signed feed (${error}); rollback failed (${rollbackError})`,
+        );
+      }
+      await deleteAsset(stagedAsset.id).catch(() => {});
+      throw error;
+    }
+  }
+  try {
+    await renameAsset(stagedAsset.id, "latest.json");
+  } catch (error) {
+    if (currentAsset) {
+      try {
+        await renameAsset(currentAsset.id, "latest.json");
+      } catch (rollbackError) {
+        throw new Error(
+          `Could not switch the signed feed (${error}); previous feed remains at ${backupName} (${rollbackError})`,
+        );
+      }
+    }
+    await deleteAsset(stagedAsset.id).catch(() => {});
+    throw error;
+  }
+  if (currentAsset) await deleteAsset(currentAsset.id);
 }
 
 export async function publishNativeAssets({
@@ -39,42 +120,56 @@ export async function publishNativeAssets({
   currentVersion,
   replaceAssets = false,
   assetCollisions = [],
-  existingFeedAsset = false,
   readCurrentVersion,
   uploadPackages,
   uploadFeed,
+  swapFeed,
 }) {
   if (currentVersion) assertNewerVersion(version, currentVersion);
-  if (!replaceAssets && (assetCollisions.length || existingFeedAsset))
-    throw new Error("Release assets already exist; pass --replace-assets to replace them");
+  if (!replaceAssets && assetCollisions.length)
+    throw new Error(
+      "Release assets already exist; pass --replace-assets to replace them",
+    );
   await uploadPackages({ clobber: replaceAssets });
-  const latestVersion = readCurrentVersion
-    ? await readCurrentVersion()
-    : currentVersion;
+  const stagedFeed = await uploadFeed();
+  const latestVersion = await readCurrentVersion();
+  if (latestVersion !== currentVersion)
+    throw new Error(
+      "The signed feed changed during publish; refusing to replace it",
+    );
   if (latestVersion) assertNewerVersion(version, latestVersion);
-  await uploadFeed({ clobber: replaceAssets });
+  await swapFeed(stagedFeed);
 }
 
-function run(command, args, env = process.env) {
+function withoutSigningSecrets(env) {
+  const childEnv = { ...env };
+  for (const name of signingVariables) delete childEnv[name];
+  return childEnv;
+}
+
+export function run(command, args, env = process.env) {
   const result = spawnSync(command, args, {
     cwd: root,
-    env,
+    env: withoutSigningSecrets(env),
     encoding: "utf8",
     stdio: "inherit",
   });
   if (result.error) throw new Error(`${command} could not start`);
-  if (result.status !== 0) throw new Error(`${command} failed (${result.status})`);
+  if (result.status !== 0)
+    throw new Error(`${command} failed (${result.status})`);
 }
 
 function capture(command, args, env = process.env) {
   const result = spawnSync(command, args, {
     cwd: root,
-    env,
+    env: withoutSigningSecrets(env),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
   if (result.error || result.status !== 0)
-    throw new Error(`${command} failed (${result.status ?? "could not start"})`);
+    throw new Error(
+      `${command} failed (${result.status ?? "could not start"})`,
+    );
   return result.stdout.trim();
 }
 
@@ -82,7 +177,12 @@ function releaseInfo(tag) {
   const result = spawnSync(
     "gh",
     ["api", `repos/${repo}/releases/tags/${tag}`],
-    { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    {
+      cwd: root,
+      env: withoutSigningSecrets(process.env),
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   );
   if (result.status === 0) return JSON.parse(result.stdout);
   if (/HTTP 404|Not Found/i.test(result.stderr)) return null;
@@ -94,7 +194,10 @@ async function currentFeedVersion(directory, env) {
   const asset = release?.assets.find(({ name }) => name === "latest.json");
   if (!asset) return null;
   const response = await fetch(asset.browser_download_url);
-  if (!response.ok) throw new Error(`Could not download the current fork feed (${response.status})`);
+  if (!response.ok)
+    throw new Error(
+      `Could not download the current fork feed (${response.status})`,
+    );
   const path = join(directory, "current-latest.json");
   await writeFile(path, new Uint8Array(await response.arrayBuffer()));
   const output = capture(
@@ -127,7 +230,13 @@ function canRunIntel() {
   return result.status === 0;
 }
 
-async function packageTarget(target, arch, directory, targetDirectory, version) {
+async function packageTarget(
+  target,
+  arch,
+  directory,
+  targetDirectory,
+  version,
+) {
   run(
     "cargo",
     [
@@ -159,12 +268,20 @@ async function combineArtifacts(staging, architectures) {
   for (const { arch } of architectures) {
     const directory = join(staging, arch);
     const metadata = `artifacts-macos-${arch}.json`;
-    const artifacts = JSON.parse(await readFile(join(directory, metadata), "utf8"));
+    const artifacts = JSON.parse(
+      await readFile(join(directory, metadata), "utf8"),
+    );
     for (const artifact of artifacts) {
-      await cp(join(directory, artifact.filename), join(combined, artifact.filename));
+      await cp(
+        join(directory, artifact.filename),
+        join(combined, artifact.filename),
+      );
       files.push(artifact);
     }
-    await writeFile(join(combined, metadata), JSON.stringify(artifacts, null, 2));
+    await writeFile(
+      join(combined, metadata),
+      JSON.stringify(artifacts, null, 2),
+    );
   }
   return { combined, files };
 }
@@ -193,9 +310,21 @@ async function publish(env, replaceAssets) {
   if (process.platform !== "darwin" || process.arch !== "arm64")
     throw new Error("Fork native releases require an Apple silicon Mac");
   if (!env.TAURI_SIGNING_PRIVATE_KEY || !env.TAURI_UPDATER_PUBKEY)
-    throw new Error("Set TAURI_SIGNING_PRIVATE_KEY and TAURI_UPDATER_PUBKEY in the local environment");
+    throw new Error(
+      "Set TAURI_SIGNING_PRIVATE_KEY and TAURI_UPDATER_PUBKEY in the local environment",
+    );
 
-  const staging = await mkdtemp(join(tmpdir(), "monocode-native-fork-"));
+  const signingEnv = Object.fromEntries(
+    signingVariables
+      .filter((name) => env[name] !== undefined)
+      .map((name) => [name, env[name]]),
+  );
+  const cleanEnv = withoutSigningSecrets(env);
+  for (const name of signingVariables) delete process.env[name];
+  const releaseLock = await acquirePublishLock(
+    join(tmpdir(), "monocode-native-fork-publish.lock"),
+  );
+  let staging;
   const buildKeys = [
     "MONOCODE_NATIVE_VERSION",
     "MONOCODE_NATIVE_APP_ID",
@@ -209,8 +338,9 @@ async function publish(env, replaceAssets) {
     buildKeys.map((key) => [key, process.env[key]]),
   );
   try {
+    staging = await mkdtemp(join(tmpdir(), "monocode-native-fork-"));
     const buildEnv = {
-      ...env,
+      ...cleanEnv,
       MONOCODE_NATIVE_VERSION: version,
       MONOCODE_NATIVE_APP_ID: appId,
       MONOCODE_NATIVE_CHANNEL: channel,
@@ -268,17 +398,23 @@ async function publish(env, replaceAssets) {
         architectures.push(intel);
       } catch {
         await rm(join(staging, intel.arch), { recursive: true, force: true });
-        console.log("Intel cross-build unavailable; publishing the arm64 package only.");
+        console.log(
+          "Intel cross-build unavailable; publishing the arm64 package only.",
+        );
       }
     }
 
-    const targets = architectures.map(({ arch }) => `darwin-${arch}-app`).join(",");
+    const targets = architectures
+      .map(({ arch }) => `darwin-${arch}-app`)
+      .join(",");
     const releaseEnv = { ...buildEnv, MONOCODE_NATIVE_TARGETS: targets };
     const { combined } = await combineArtifacts(staging, architectures);
     const tag = `native-fork-v${version}`;
-    releaseEnv.NATIVE_RELEASE_ASSET_BASE_URL =
-      `https://github.com/${repo}/releases/download/${tag}`;
-    const files = await prepareNativeRelease(combined, releaseEnv);
+    releaseEnv.NATIVE_RELEASE_ASSET_BASE_URL = `https://github.com/${repo}/releases/download/${tag}`;
+    const files = await prepareNativeRelease(combined, {
+      ...releaseEnv,
+      ...signingEnv,
+    });
     run(
       "cargo",
       [
@@ -304,9 +440,6 @@ async function publish(env, replaceAssets) {
     const assetCollisions = (versionRelease?.assets ?? [])
       .map(({ name }) => name)
       .filter((name) => uploadedNames.has(name));
-    const existingFeedAsset = (feedRelease?.assets ?? []).some(
-      ({ name }) => name === "latest.json",
-    );
     const latestVersion = await currentFeedVersion(staging, buildEnv);
     if (latestVersion) assertNewerVersion(version, latestVersion);
     const sha = capture("git", ["rev-parse", "HEAD"]);
@@ -315,21 +448,83 @@ async function publish(env, replaceAssets) {
       currentVersion: latestVersion,
       replaceAssets,
       assetCollisions,
-      existingFeedAsset,
       readCurrentVersion: () => currentFeedVersion(staging, buildEnv),
       uploadPackages: async ({ clobber }) => {
         if (!versionRelease)
-          createRelease(tag, `Monocode Native Fork ${version}`, `Fork native update ${version}.`, true, sha);
-        const args = ["release", "upload", tag, ...files.map((file) => join(combined, file)), "--repo", repo];
+          createRelease(
+            tag,
+            `Monocode Native Fork ${version}`,
+            `Fork native update ${version}.`,
+            true,
+            sha,
+          );
+        const args = [
+          "release",
+          "upload",
+          tag,
+          ...files.map((file) => join(combined, file)),
+          "--repo",
+          repo,
+        ];
         if (clobber) args.push("--clobber");
         run("gh", args);
       },
-      uploadFeed: async ({ clobber }) => {
+      uploadFeed: async () => {
         if (!feedRelease)
-          createRelease(feedTag, "Monocode Native Fork Update Feed", "Mutable signed feed for the fork native app.", false, sha);
-        const args = ["release", "upload", feedTag, join(combined, "latest.json"), "--repo", repo];
-        if (clobber) args.push("--clobber");
-        run("gh", args);
+          createRelease(
+            feedTag,
+            "Monocode Native Fork Update Feed",
+            "Mutable signed feed for the fork native app.",
+            false,
+            sha,
+          );
+        const temporaryName = `latest-${version}-${randomUUID()}.json`;
+        const temporaryPath = join(combined, temporaryName);
+        await copyFile(join(combined, "latest.json"), temporaryPath);
+        run("gh", [
+          "release",
+          "upload",
+          feedTag,
+          temporaryPath,
+          "--repo",
+          repo,
+        ]);
+        return { name: temporaryName };
+      },
+      swapFeed: async ({ name }) => {
+        const release = releaseInfo(feedTag);
+        const currentAsset = release?.assets.find(
+          ({ name: assetName }) => assetName === "latest.json",
+        );
+        const newAsset = release?.assets.find(
+          ({ name: assetName }) => assetName === name,
+        );
+        if (!newAsset)
+          throw new Error(
+            "The staged signed feed asset is missing from GitHub Releases",
+          );
+        await replaceFeedAsset({
+          newAsset,
+          currentAsset,
+          temporaryName: name,
+          backupName: `latest-backup-${version}-${randomUUID()}.json`,
+          renameAsset: async (id, assetName) =>
+            run("gh", [
+              "api",
+              "--method",
+              "PATCH",
+              `repos/${repo}/releases/assets/${id}`,
+              "-f",
+              `name=${assetName}`,
+            ]),
+          deleteAsset: async (id) =>
+            run("gh", [
+              "api",
+              "--method",
+              "DELETE",
+              `repos/${repo}/releases/assets/${id}`,
+            ]),
+        });
       },
     });
     console.log(`Published ${version} to ${repo}; feed updated at ${feedUrl}`);
@@ -338,7 +533,8 @@ async function publish(env, replaceAssets) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    await rm(staging, { recursive: true, force: true });
+    if (staging) await rm(staging, { recursive: true, force: true });
+    await releaseLock();
   }
 }
 
