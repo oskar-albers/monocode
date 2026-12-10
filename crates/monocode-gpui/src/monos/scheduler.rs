@@ -1579,13 +1579,32 @@ impl Monos {
             s.title = format!("{} · {}", mono.label(), name);
             db.title(s.id, &s.title)?;
             drop(db);
+            let models = Kind::parse(&provider)
+                .and_then(|kind| {
+                    let models = monocode_core::catalog::models_for(kind, &inherited.account)
+                        .unwrap_or_default();
+                    let model = monocode_core::catalog::run_model(
+                        kind,
+                        inherited.model.as_deref(),
+                        &models,
+                    );
+                    if !monocode_core::catalog::same_model_id(
+                        kind,
+                        inherited.model.as_deref(),
+                        model.as_deref(),
+                        &models,
+                    ) {
+                        inherited.effort = None;
+                        inherited.model_settings.clear();
+                        inherited.fast = false;
+                        inherited.thinking = None;
+                        inherited.service_tier = None;
+                    }
+                    inherited.model = model;
+                    Some(models)
+                })
+                .unwrap_or_default();
             if triage && inherited.usage_limit.is_none() {
-                // The catalog is cached for a few minutes; a miss keeps the Mono's model.
-                let models = Kind::parse(&provider)
-                    .and_then(|kind| {
-                        monocode_core::catalog::models_for(kind, &inherited.account).ok()
-                    })
-                    .unwrap_or_default();
                 if let Some((model, effort)) =
                     heartbeat::model(&provider, inherited.model.as_deref(), &models)
                 {
@@ -1593,6 +1612,7 @@ impl Monos {
                     inherited.effort = effort;
                     inherited.model_settings.clear();
                     inherited.fast = false;
+                    inherited.thinking = None;
                     inherited.service_tier = None;
                 }
             }

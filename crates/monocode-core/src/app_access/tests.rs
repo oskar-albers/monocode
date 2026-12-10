@@ -182,6 +182,162 @@ fn operator_launch_applies_validated_overrides_without_transferring_app_access()
 }
 
 #[test]
+fn operator_launch_replaces_an_inherited_model_missing_from_the_harness_catalog() {
+    let mut fallback = Model {
+        id: "claude-sonnet-5-5".into(),
+        name: "Sonnet".into(),
+        alias_target: None,
+        efforts: vec!["low".into()],
+        default_effort: Some("low".into()),
+        fast: false,
+        thinking: false,
+        default: true,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = Settings {
+        model: Some("gpt-6.2-sol".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue"}),
+        "claude",
+        settings,
+        Kind::Claude,
+        &[fallback.clone()],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(settings.effort, None);
+
+    fallback.default = false;
+    let settings = launch_settings(
+        &json!({"prompt":"Continue"}),
+        "claude",
+        Settings {
+            model: Some("claude-sonnet-5-4".into()),
+            ..Default::default()
+        },
+        Kind::Claude,
+        &[fallback],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-sonnet-5-5"));
+}
+
+#[test]
+fn operator_launch_preserves_a_concrete_id_advertised_as_an_alias_target() {
+    let alias = Model {
+        id: "opus".into(),
+        name: "Opus".into(),
+        alias_target: Some("claude-opus-5-5".into()),
+        efforts: vec!["low".into(), "high".into()],
+        default_effort: Some("low".into()),
+        fast: true,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue","effort":"high"}),
+        "claude",
+        Settings {
+            model: Some("claude:opus-5-5".into()),
+            model_settings: [("context".into(), "1m".into())].into_iter().collect(),
+            ..Default::default()
+        },
+        Kind::Claude,
+        &[alias],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+    assert_eq!(
+        settings.model_settings.get("context").map(String::as_str),
+        Some("1m")
+    );
+}
+
+#[test]
+fn operator_launch_validates_effort_against_exact_model_before_alias() {
+    let alias = Model {
+        id: "opus".into(),
+        name: "Opus alias".into(),
+        alias_target: Some("claude-opus-5-5".into()),
+        efforts: vec!["low".into()],
+        default_effort: Some("low".into()),
+        fast: false,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let exact = Model {
+        id: "claude-opus-5-5".into(),
+        name: "Opus 5.5".into(),
+        alias_target: None,
+        efforts: vec!["high".into()],
+        default_effort: Some("high".into()),
+        fast: false,
+        thinking: false,
+        default: false,
+        tiers: Vec::new(),
+        controls: Vec::new(),
+    };
+    let settings = launch_settings(
+        &json!({"prompt":"Continue","model":"claude-opus-5-5","effort":"high"}),
+        "claude",
+        Settings::default(),
+        Kind::Claude,
+        &[alias, exact],
+    )
+    .unwrap();
+    assert_eq!(settings.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(settings.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn inherited_models_require_catalog_discovery_before_launch() {
+    assert!(launch_needs_model_catalog(
+        &json!({"prompt":"Continue"}),
+        &Settings {
+            model: Some("claude:opus-5-5".into()),
+            ..Default::default()
+        }
+    ));
+    assert!(!launch_needs_model_catalog(
+        &json!({"prompt":"Continue"}),
+        &Settings::default()
+    ));
+}
+
+#[test]
+fn inherited_saved_model_survives_catalog_discovery_failure() {
+    let input = json!({"prompt":"Continue"});
+    let saved = Settings {
+        model: Some("claude-opus-5-5".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let models = launch_models_after_discovery(&input, Err("offline".into()), None).unwrap();
+    assert!(models.is_empty());
+    let launched = launch_settings(&input, "claude", saved, Kind::Claude, &models).unwrap();
+    assert_eq!(launched.model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(launched.effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn explicit_model_still_requires_successful_catalog_discovery() {
+    let input = json!({"prompt":"Continue", "model":"claude-opus-5-5"});
+    assert_eq!(
+        launch_models_after_discovery(&input, Err("offline".into()), None).unwrap_err(),
+        "offline"
+    );
+}
+
+#[test]
 fn operator_thread_access_survives_reopen_without_enabling_other_sessions() {
     let dir = tempfile::tempdir().unwrap();
     for shared in [false, true] {
