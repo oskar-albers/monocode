@@ -118,7 +118,7 @@ function makeHost(reply: string, approve?: { wait: Promise<void> }) {
     id: "mono",
     cwd: "/code/app",
     harness: "claude",
-    model: "claude:x",
+    model: "claude:gpt-6.2-sol",
     blocks: [],
   } as unknown as Session;
   const sessions: Session[] = [mono];
@@ -248,6 +248,17 @@ it("runs a due habit in a hidden session and posts what it found", async () => {
   });
   expect(host.remove).toHaveBeenCalledWith(runId);
   expect(stored[0].nextRunAt).toBeGreaterThan(Date.now());
+});
+
+it("uses the Mono harness default when its saved model is unavailable", async () => {
+  const host = setup("CI is red on main since #712.");
+
+  await vi.waitFor(() => expect(host.run).toHaveBeenCalled());
+
+  expect(host.add.mock.calls[0][0]).toMatchObject({
+    harness: "claude",
+    model: "claude:sonnet-5",
+  });
 });
 
 it("posts nothing when the run has nothing to say", async () => {

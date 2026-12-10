@@ -6,6 +6,7 @@ import {
   type MonoSpawnedSession,
   type Session,
 } from "../../features/sessions/model/session";
+import { modelsFor, resolveModel } from "../../features/sessions/model/models";
 import {
   findMono,
   listMonos,
@@ -76,6 +77,18 @@ export type MonoHabitHost = {
 };
 
 const POLL_MS = 2_000;
+
+/** Use the Mono's current model when its harness still advertises it. */
+function habitRunModel(harness: Session["harness"], model: string): string {
+  const resolved = resolveModel(harness, model);
+  const catalog = modelsFor(harness);
+  // An empty catalog means discovery has not provided a way to validate the
+  // model yet (notably for Codex, which has no bundled model list).
+  if (catalog.length === 0) return resolved.id;
+  return catalog.some((entry) => entry.id === resolved.id)
+    ? resolved.id
+    : resolveModel(harness).id;
+}
 
 /** The last thing the run said, which is its message to the user. */
 function finalReply(session: Session | undefined): string {
@@ -182,7 +195,7 @@ export function useMonoHabits(host: MonoHabitHost, enabled = true) {
         ...newSession(
           mono.harness,
           mono.cwd,
-          mono.model,
+          habitRunModel(mono.harness, mono.model),
           "full-access",
           mono.modelSettings,
         ),
