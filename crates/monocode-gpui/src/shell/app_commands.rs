@@ -352,43 +352,6 @@ impl Shell {
         let inherited = caller.settings.clone();
         let input = call.input.clone();
         let action = call.action.clone();
-        let gate = match action.as_str() {
-            "sessions.start" => Kind::parse(input["harness"].as_str().unwrap_or(&provider))
-                .and_then(|kind| {
-                    (kind == Kind::Claude).then(|| {
-                        let profile = if kind.id() == provider {
-                            self.sessions.get(&call.session)
-                                .and_then(|view| view.read(cx).app_action_settings(cx).ok())
-                                .map(|settings| settings.account.id).unwrap_or_default()
-                        } else {
-                            crate::accounts::get(cx)
-                                .map(|center| center.read(cx).selected(kind, &project).id)
-                                .unwrap_or_default()
-                        };
-                        (kind, app::UsageGateAction::Start, profile)
-                    })
-                }),
-            "sessions.send" => self
-                .app_target(&input, call.session, &project, true, cx)
-                .ok()
-                .and_then(|id| self.ensure_session(id, cx))
-                .and_then(|view| {
-                    let session = view.read(cx);
-                    (session.summary.provider == Kind::Claude.id()).then(|| {
-                        let profile = session.app_action_settings(cx).ok()
-                            .map(|settings| settings.account.id).unwrap_or_default();
-                        (Kind::Claude, app::UsageGateAction::Send, profile)
-                    })
-                }),
-            _ => None,
-        };
-        if let Some((kind, operation, account)) = gate
-            && let Some(error) = crate::accounts::get(cx)
-                .and_then(|center| center.read(cx).usage_gate_error(kind, &account, operation, monocode_core::usage::now_ms()))
-        {
-            self.finish_app_call_uncached(call, Err(error));
-            return;
-        }
         let result: Result<Value, String> = match action.as_str() {
             "sessions.list" => Ok(
                 json!({"cwd":project,"sessions":self.order.iter().filter_map(|id|{
@@ -443,6 +406,19 @@ impl Shell {
                         return;
                     }
                 };
+                if kind == Kind::Claude
+                    && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                        center.read(cx).usage_gate_error(
+                            kind,
+                            &settings.account.id,
+                            app::UsageGateAction::Start,
+                            monocode_core::usage::now_ms(),
+                        )
+                    })
+                {
+                    self.finish_app_call_uncached(call, Err(error));
+                    return;
+                }
                 let caller = call.session;
                 let request = call.request_id.clone();
                 let fingerprint = app::fingerprint(&action, &input);
@@ -563,12 +539,33 @@ impl Shell {
                                 match app::prompt(&input) {
                                     Err(e) => Err(e),
                                     Ok(prompt) => {
+                                        let send_settings = match view.read(cx).app_action_settings(cx) {
+                                            Ok(settings) => settings,
+                                            Err(error) => {
+                                                self.finish_app_call(call, Err(error), cx);
+                                                return;
+                                            }
+                                        };
+                                        if action == "sessions.send"
+                                            && view.read(cx).summary.provider == Kind::Claude.id()
+                                            && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                                                center.read(cx).usage_gate_error(
+                                                    Kind::Claude,
+                                                    &send_settings.account.id,
+                                                    app::UsageGateAction::Send,
+                                                    monocode_core::usage::now_ms(),
+                                                )
+                                            })
+                                        {
+                                            self.finish_app_call_uncached(call, Err(error));
+                                            return;
+                                        }
                                         view.update(cx, |v, cx| {
                                             if action == "sessions.draft" {
                                                 v.save_app_draft(prompt, cx)
                                             } else {
                                                 v.install_transfer(
-                                                    v.settings.clone(),
+                                                    send_settings,
                                                     Some(prompt),
                                                     cx,
                                                 )

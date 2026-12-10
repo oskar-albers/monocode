@@ -334,42 +334,6 @@ impl Monos {
                     (Kind::Claude, app::UsageGateAction::Coordination, account)
                 })
             }),
-            "sessions.start" => {
-                let provider = input["harness"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| source.as_ref().map(|v| v.read(cx).summary.provider.clone()))
-                    .unwrap_or_else(|| "codex".into());
-                Kind::parse(&provider).and_then(|kind| {
-                    if kind != Kind::Claude { return None; }
-                    let source_provider = source.as_ref().map(|v| v.read(cx).summary.provider.clone());
-                    let profile = if source_provider.as_deref() == Some(kind.id()) {
-                        source.as_ref().and_then(|v| v.read(cx).app_action_settings(cx).ok())
-                            .map(|settings| settings.account.id)
-                            .unwrap_or_default()
-                    } else {
-                        crate::accounts::get(cx)
-                            .map(|center| center.read(cx).selected(kind, &project).id)
-                            .unwrap_or_default()
-                    };
-                    Some((kind, app::UsageGateAction::Start, profile))
-                })
-            }
-            "sessions.send" => id(&input, "sessionId")
-                .ok()
-                .and_then(|session| self.owner.upgrade().and_then(|owner| {
-                    owner.update(cx, |owner, cx| owner.mono_ensure_session(session, cx))
-                }))
-                .filter(|view| monocode_core::files::path_key(&view.read(cx).summary.cwd)
-                    == monocode_core::files::path_key(&project))
-                .and_then(|view| {
-                    let session = view.read(cx);
-                    (session.summary.provider == Kind::Claude.id()).then(|| {
-                        let profile = session.app_action_settings(cx).ok()
-                            .map(|settings| settings.account.id).unwrap_or_default();
-                        (Kind::Claude, app::UsageGateAction::Send, profile)
-                    })
-                }),
             _ => None,
         };
         if let Some((kind, operation, account)) = gate
@@ -447,6 +411,19 @@ impl Monos {
                         return;
                     }
                 };
+                if kind == Kind::Claude
+                    && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                        center.read(cx).usage_gate_error(
+                            kind,
+                            &settings.account.id,
+                            app::UsageGateAction::Start,
+                            now_ms() as i64,
+                        )
+                    })
+                {
+                    self.finish_uncached(call, Err(error));
+                    return;
+                }
                 let draft = flag(&input, "draft", false);
                 let request = call.request_id.clone();
                 self.call_work(
@@ -559,6 +536,20 @@ impl Monos {
                                     return;
                                 }
                             };
+                            if action == "sessions.send"
+                                && view.read(cx).summary.provider == Kind::Claude.id()
+                                && let Some(error) = crate::accounts::get(cx).and_then(|center| {
+                                    center.read(cx).usage_gate_error(
+                                        Kind::Claude,
+                                        &send_settings.account.id,
+                                        app::UsageGateAction::Send,
+                                        now_ms() as i64,
+                                    )
+                                })
+                            {
+                                self.finish_uncached(call, Err(error));
+                                return;
+                            }
                             let sent = view.update(cx, |v, cx| {
                                 v.mono_external_send(
                                     prompt,
