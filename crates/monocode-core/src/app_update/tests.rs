@@ -13,6 +13,22 @@ fn config(version: &str) -> Config {
 }
 
 #[test]
+fn app_identity_uses_build_overrides_and_keeps_upstream_defaults() {
+    assert_eq!(
+        APP_ID,
+        option_env!("MONOCODE_NATIVE_APP_ID")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("dev.usemono.gpui")
+    );
+    assert_eq!(
+        CHANNEL,
+        option_env!("MONOCODE_NATIVE_CHANNEL")
+            .filter(|value| !value.is_empty())
+            .unwrap_or("native-preview")
+    );
+}
+
+#[test]
 fn signed_tauri_key_and_packages_work_for_each_native_target() {
     for target in [
         "darwin-aarch64-app",

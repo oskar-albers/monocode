@@ -17,8 +17,14 @@ use std::{
     time::Duration,
 };
 
-pub const APP_ID: &str = "dev.usemono.gpui";
-pub const CHANNEL: &str = "native-preview";
+pub const APP_ID: &str = match option_env!("MONOCODE_NATIVE_APP_ID") {
+    Some(value) if !value.is_empty() => value,
+    _ => "dev.usemono.gpui",
+};
+pub const CHANNEL: &str = match option_env!("MONOCODE_NATIVE_CHANNEL") {
+    Some(value) if !value.is_empty() => value,
+    _ => "native-preview",
+};
 const MAX_FEED: u64 = 2 * 1024 * 1024;
 const MAX_PACKAGE: u64 = 1024 * 1024 * 1024;
 

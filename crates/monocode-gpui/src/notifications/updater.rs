@@ -52,6 +52,20 @@ enum Progress {
 pub(crate) fn version() -> &'static str {
     option_env!("MONOCODE_NATIVE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
 }
+fn build_config(
+    endpoint: Option<&str>,
+    key: Option<&str>,
+    version: &str,
+) -> Result<Config, String> {
+    let endpoint = endpoint
+        .filter(|value| !value.is_empty())
+        .ok_or("Automatic updates aren’t configured for this build")?;
+    let key = key
+        .filter(|value| !value.is_empty())
+        .ok_or("This build has no update verification key")?;
+    Config::new(endpoint, key, version)
+}
+
 pub(crate) fn shared(store: Database, cx: &mut App) -> Entity<Updater> {
     if let Some(shared) = cx.try_global::<Shared>() {
         return shared.0.clone();
@@ -76,15 +90,11 @@ pub(crate) struct Updater {
 impl EventEmitter<Event> for Updater {}
 impl Updater {
     fn new(store: Database, cx: &mut Context<Self>) -> Self {
-        let setup = (|| {
-            let endpoint = option_env!("MONOCODE_NATIVE_UPDATER_ENDPOINT")
-                .filter(|v| !v.is_empty())
-                .ok_or("Automatic updates aren’t configured for this build")?;
-            let key = option_env!("MONOCODE_NATIVE_UPDATER_PUBKEY")
-                .filter(|v| !v.is_empty())
-                .ok_or("This build has no update verification key")?;
-            Config::new(endpoint, key, version())
-        })();
+        let setup = build_config(
+            option_env!("MONOCODE_NATIVE_UPDATER_ENDPOINT"),
+            option_env!("MONOCODE_NATIVE_UPDATER_PUBKEY"),
+            version(),
+        );
         let (config, message) = match setup {
             Ok(config) => (Some(config), None),
             Err(error) => (None, Some(error)),
@@ -282,6 +292,7 @@ impl Updater {
         .detach();
     }
 }
+
 /// What the updater offers right now, for Settings' About button.
 pub(crate) enum Action {
     Check,
@@ -421,8 +432,54 @@ pub(crate) fn row(entity: Entity<Updater>, cx: &App) -> gpui::AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use gpui::TestAppContext;
     use std::sync::{Arc, Mutex};
+
+    const KEY: &str = include_str!("../../../monocode-core/src/app_update/fixtures/public-key.txt");
+
+    #[test]
+    fn build_config_uses_the_selected_feed_and_key_without_fallback() {
+        let upstream = build_config(
+            Some("https://updates.example.test/native-preview/latest.json"),
+            Some(KEY),
+            "0.16.0",
+        )
+        .unwrap();
+        assert_eq!(
+            upstream.endpoint,
+            "https://updates.example.test/native-preview/latest.json"
+        );
+        assert_eq!(upstream.public_key, KEY);
+
+        let public_key = String::from_utf8(STANDARD.decode(KEY.trim()).unwrap()).unwrap();
+        let (comment, encoded_bytes) = public_key.split_once('\n').unwrap();
+        let mut bytes = STANDARD.decode(encoded_bytes.trim()).unwrap();
+        bytes[2] ^= 1;
+        let fork_key = STANDARD.encode(format!("{comment}\n{}", STANDARD.encode(bytes)));
+        let fork = build_config(
+            Some("https://github.com/oskar-albers/monocode/releases/download/native-fork-latest/latest.json"),
+            Some(&fork_key),
+            "0.16.0-preview.1",
+        )
+        .unwrap();
+        assert_eq!(
+            fork.endpoint,
+            "https://github.com/oskar-albers/monocode/releases/download/native-fork-latest/latest.json"
+        );
+        assert_eq!(fork.public_key, fork_key);
+        assert_ne!(fork.public_key, upstream.public_key);
+        assert!(build_config(None, Some(KEY), "0.16.0").is_err());
+        assert!(
+            build_config(
+                Some("https://updates.example.test/latest.json"),
+                None,
+                "0.16.0"
+            )
+            .is_err()
+        );
+    }
+
     #[gpui::test]
     fn quit_waits_for_installation_to_finish(cx: &mut TestAppContext) {
         let store = Arc::new(Mutex::new(
