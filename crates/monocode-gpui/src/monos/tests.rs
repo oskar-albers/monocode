@@ -809,7 +809,7 @@ fn claude_send_gate_uses_the_saved_account_that_will_submit(cx: &mut TestAppCont
 #[gpui::test]
 fn deferred_mono_send_waits_for_stop_check_and_same_request_can_retry(cx: &mut TestAppContext) {
     let s = setup(cx);
-    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 0., cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
     let started = call(
         &s,
         "deferred-target",
@@ -826,16 +826,29 @@ fn deferred_mono_send_waits_for_stop_check_and_same_request_can_retry(cx: &mut T
         owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
     });
     view.update(cx, |view, _| view.mono_unload_history_for_test());
+    view.update(cx, |view, _| view.mono_busy_after_external_for_test());
 
-    let input = json!({"project":s.project,"sessionId":target,"prompt":"Send after restore"});
+    sequence_usage_gate(&[70., 95.], cx);
+    let input = json!({
+        "project":s.project,
+        "sessionId":target,
+        "prompt":"Send after restore",
+        "notifyOnComplete":true
+    });
     let pending = begin_call(&s, "deferred-retry", "sessions.send", input.clone(), cx);
     assert!(pending.try_recv().is_err(), "reply waits for restored history");
-    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 95., cx);
     cx.run_until_parked();
     let denied = pending.try_recv().unwrap().unwrap_err();
     assert!(denied.contains("5% remaining"), "{denied}");
+    s.manager.read_with(cx, |manager, _| {
+        assert!(
+            manager.roster.get(&s.id).unwrap().launches.iter().all(|launch| {
+                launch.session_id != target || !launch.notify_on_complete
+            }),
+            "a denied deferred send registered completion tracking"
+        );
+    });
 
-    view.update(cx, |view, _| view.busy = true);
     cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 30., cx);
     let retried = call(&s, "deferred-retry", "sessions.send", input, cx)
         .try_recv()

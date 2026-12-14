@@ -188,6 +188,8 @@ pub(crate) struct Conversation {
     pub(crate) mono_turn: u64,
     pub(crate) submission_generation: u64,
     mono_ui: mono::ChatState,
+    #[cfg(test)]
+    mono_busy_after_external_for_test: bool,
     project_appearance: monocode_core::project_appearance::ProjectAppearance,
     classic_layout: bool,
     catalog: Vec<Model>,
@@ -599,6 +601,8 @@ impl Conversation {
             mono_turn: 0,
             submission_generation: 0,
             mono_ui: mono::ChatState::default(),
+            #[cfg(test)]
+            mono_busy_after_external_for_test: false,
             transcript,
             review,
             _review_events: review_events,

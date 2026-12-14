@@ -616,33 +616,13 @@ impl Monos {
                                 self.finish_call(call, Err(e), cx);
                                 return;
                             }
-                            if flag(&input, "notifyOnComplete", false) {
-                                if let Some(m) = self.roster.get_mut(&mono.id) {
-                                    let origin = source.map(|v| v.read(cx).mono_turn).unwrap_or(0);
-                                    if let Some(launch) =
-                                        m.launches.iter_mut().find(|l| l.session_id == session)
-                                    {
-                                        launch.completed = false;
-                                        launch.dismissed = false;
-                                        launch.notify_on_complete = true;
-                                        launch.origin_turn = ((call.session as u64) << 32) | origin;
-                                    } else {
-                                        let summary = &view.read(cx).summary;
-                                        m.launches.push(Launch {
-                                            session_id: session,
-                                            cwd: summary.cwd.clone(),
-                                            title: summary.title.clone(),
-                                            harness: summary.provider.clone(),
-                                            model: view.read(cx).mono_model(),
-                                            origin_turn: ((call.session as u64) << 32) | origin,
-                                            notify_on_complete: true,
-                                            completed: false,
-                                            dismissed: false,
-                                        });
-                                    }
-                                }
-                                self.save(cx);
-                            }
+                            let completion = flag(&input, "notifyOnComplete", false).then(|| {
+                                (
+                                    mono.id.clone(),
+                                    view.clone(),
+                                    source.map(|v| v.read(cx).mono_turn).unwrap_or(0),
+                                )
+                            });
                             cx.spawn(async move |this, cx| {
                                 let result = result
                                     .recv()
@@ -652,6 +632,44 @@ impl Monos {
                                     if result.is_err() {
                                         this.finish_uncached(call, result);
                                     } else {
+                                        if let Some((mono_id, view, origin)) = completion {
+                                            let (cwd, title, harness, model) = {
+                                                let view = view.read(cx);
+                                                (
+                                                    view.summary.cwd.clone(),
+                                                    view.summary.title.clone(),
+                                                    view.summary.provider.clone(),
+                                                    view.mono_model(),
+                                                )
+                                            };
+                                            if let Some(mono) = this.roster.get_mut(&mono_id) {
+                                                if let Some(launch) = mono
+                                                    .launches
+                                                    .iter_mut()
+                                                    .find(|l| l.session_id == session)
+                                                {
+                                                    launch.completed = false;
+                                                    launch.dismissed = false;
+                                                    launch.notify_on_complete = true;
+                                                    launch.origin_turn =
+                                                        ((call.session as u64) << 32) | origin;
+                                                } else {
+                                                    mono.launches.push(Launch {
+                                                        session_id: session,
+                                                        cwd,
+                                                        title,
+                                                        harness,
+                                                        model,
+                                                        origin_turn: ((call.session as u64) << 32)
+                                                            | origin,
+                                                        notify_on_complete: true,
+                                                        completed: false,
+                                                        dismissed: false,
+                                                    });
+                                                }
+                                                this.save(cx);
+                                            }
+                                        }
                                         this.finish_call(call, result, cx);
                                     }
                                 });

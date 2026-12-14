@@ -140,6 +140,10 @@ impl Conversation {
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono_ui.external.is_some()
     }
+    #[cfg(test)]
+    pub(crate) fn mono_busy_after_external_for_test(&mut self) {
+        self.mono_busy_after_external_for_test = true;
+    }
     pub(crate) fn mono_fail_external(&mut self, error: String) {
         if let Some((_, _, _, _, reply)) = self.mono_ui.external.take() {
             let _ = reply.try_send(Err(error));
@@ -168,6 +172,11 @@ impl Conversation {
             return Err("Session is busy or has an unsent draft".into());
         }
         self.mono_ui.external = Some((prompt, draft, settings, response, reply));
+        #[cfg(test)]
+        if self.mono_busy_after_external_for_test {
+            self.busy = true;
+            self.mono_busy_after_external_for_test = false;
+        }
         if self.history_ready() {
             self.mono_flush_external(cx);
         } else {
