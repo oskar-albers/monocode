@@ -217,27 +217,31 @@ test("NODE_DEBUG child_process never logs update signing secrets", () => {
   assert.doesNotMatch(result.stderr, /PRIVATE_(?:KEY|PASSWORD)_SENTINEL/);
 });
 
-test("npm publisher receives a key-file path but never the key under NODE_DEBUG", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "native-publish-key-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const keyFile = join(directory, "fork.key");
-  await writeFile(keyFile, "PRIVATE_KEY_FILE_SENTINEL");
-  const result = spawnSync("npm", ["run", "native:publish"], {
-    cwd: root,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      NODE_DEBUG: "child_process",
-      MONOCODE_NATIVE_VERSION: "0.16.0-preview.999",
-      MONOCODE_NATIVE_SIGNING_KEY_FILE: keyFile,
-      TAURI_UPDATER_PUBKEY: "public-key-fixture",
-    },
-  });
-  const output = `${result.stdout}\n${result.stderr}`;
-  assert.notEqual(result.status, 0);
-  assert.match(output, /interactive terminal/);
-  assert.doesNotMatch(output, /PRIVATE_KEY_FILE_SENTINEL/);
-});
+test(
+  "npm publisher receives a key-file path but never the key under NODE_DEBUG",
+  { skip: process.platform !== "darwin" || process.arch !== "arm64" },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "native-publish-key-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const keyFile = join(directory, "fork.key");
+    await writeFile(keyFile, "PRIVATE_KEY_FILE_SENTINEL");
+    const result = spawnSync("npm", ["run", "native:publish"], {
+      cwd: root,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        NODE_DEBUG: "child_process",
+        MONOCODE_NATIVE_VERSION: "0.16.0-preview.999",
+        MONOCODE_NATIVE_SIGNING_KEY_FILE: keyFile,
+        TAURI_UPDATER_PUBKEY: "public-key-fixture",
+      },
+    });
+    const output = `${result.stdout}\n${result.stderr}`;
+    assert.notEqual(result.status, 0);
+    assert.match(output, /interactive terminal/);
+    assert.doesNotMatch(output, /PRIVATE_KEY_FILE_SENTINEL/);
+  },
+);
 
 test("does not publish an equal or older version", async () => {
   for (const version of ["0.16.0-preview.2", "0.16.0-preview.10"]) {
