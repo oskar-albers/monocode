@@ -156,7 +156,10 @@ impl Conversation {
                         this.pump_follow_ups(cx);
                         this.mono_flush_external(cx);
                     }
-                    Err(error) => this.status = error,
+                    Err(error) => {
+                        this.status = error.clone();
+                        this.mono_fail_external(error);
+                    }
                 }
                 cx.emit(SessionChanged);
                 cx.notify();

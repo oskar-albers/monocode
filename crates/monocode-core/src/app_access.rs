@@ -9,6 +9,57 @@ use crate::{
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+pub const CLAUDE_SLOW_DOWN_REMAINING_PERCENT: f64 = 20.0;
+pub const CLAUDE_STOP_REMAINING_PERCENT: f64 = 10.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageGateAction {
+    Start,
+    Send,
+    Coordination,
+}
+
+/// Apply the native Claude usage policy to an already available snapshot.
+pub fn claude_usage_block(
+    kind: Kind,
+    action: UsageGateAction,
+    snapshot: Option<&crate::usage::Snapshot>,
+    now: i64,
+) -> Option<String> {
+    if kind != Kind::Claude {
+        return None;
+    }
+    let remaining = snapshot?
+        .windows
+        .iter()
+        .find(|window| window.minutes == 300)
+        .map(|window| {
+            if window.resets_at.is_some_and(|at| at <= now) {
+                100.0
+            } else {
+                100.0 - window.used_percent.clamp(0.0, 100.0)
+            }
+        })?;
+    let percent = if remaining.fract() == 0.0 {
+        format!("{remaining:.0}")
+    } else {
+        format!("{remaining:.1}")
+    };
+
+    if remaining <= CLAUDE_STOP_REMAINING_PERCENT {
+        return Some(match action {
+            UsageGateAction::Coordination => format!(
+                "Claude usage at {percent}% remaining: stop, scheduled Claude runs and mailbox sends blocked"
+            ),
+            UsageGateAction::Start | UsageGateAction::Send => format!(
+                "Claude usage at {percent}% remaining: stop, Claude starts and sends blocked"
+            ),
+        });
+    }
+    (action == UsageGateAction::Start && remaining <= CLAUDE_SLOW_DOWN_REMAINING_PERCENT)
+        .then(|| format!("Claude usage at {percent}% remaining: slow-down, new sessions blocked"))
+}
+
 #[cfg(test)]
 mod tests;
 

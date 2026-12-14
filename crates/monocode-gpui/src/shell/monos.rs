@@ -40,6 +40,10 @@ impl Shell {
         self.sessions.remove(&id);
     }
     #[cfg(test)]
+    pub(crate) fn mono_evict_session_view(&mut self, id: i64) {
+        self.sessions.remove(&id);
+    }
+    #[cfg(test)]
     pub(crate) fn mono_manager(&self) -> Entity<crate::monos::Monos> {
         self.monos.as_ref().unwrap().clone()
     }

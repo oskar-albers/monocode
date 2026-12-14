@@ -650,7 +650,53 @@ fn heartbeat_runs_keep_the_monos_selected_permissions(cx: &mut TestAppContext) {
     }
 }
 
+fn cache_claude_usage(s: &Setup, account: &str, used_percent: f64, cx: &mut TestAppContext) {
+    cx.update(|cx| crate::accounts::install(s.store.clone(), cx));
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        let key = crate::accounts::Key::new(
+            Kind::Claude,
+            center.profile(account),
+            None,
+        );
+        center.usage.insert(
+            key,
+            crate::accounts::Cached {
+                snapshot: Some(monocode_core::usage::Snapshot {
+                    windows: vec![monocode_core::usage::Window {
+                        used_percent,
+                        minutes: 300,
+                        resets_at: None,
+                    }],
+                    updated_at: monocode_core::usage::now_ms(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+    });
+}
+
+fn sequence_usage_gate(used_percent: &[f64], cx: &mut TestAppContext) {
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        center.set_usage_gate_test_percentages(used_percent.iter().copied());
+    });
+}
+
 fn call(
+    s: &Setup,
+    request: &str,
+    action: &str,
+    input: Value,
+    cx: &mut TestAppContext,
+) -> mpsc::Receiver<Result<Value, String>> {
+    let rx = begin_call(s, request, action, input, cx);
+    cx.run_until_parked();
+    rx
+}
+
+fn begin_call(
     s: &Setup,
     request: &str,
     action: &str,
@@ -671,9 +717,243 @@ fn call(
             s.manager.update(cx, |m, cx| m.app_call(call, w, cx))
         })
         .unwrap();
-    cx.run_until_parked();
     rx
 }
+
+#[gpui::test]
+fn claude_stop_denial_is_enforced_at_app_api_and_same_request_can_retry(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 95., cx);
+    let input = json!({
+        "project":s.project,
+        "harness":"claude",
+        "prompt":"Review quietly",
+        "draft":true
+    });
+    let denied = call(&s, "retry-after-reset", "sessions.start", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(denied.contains("stop"), "{denied}");
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
+    let retried = call(&s, "retry-after-reset", "sessions.start", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried["accepted"], true);
+}
+
+#[gpui::test]
+fn claude_send_gate_uses_the_saved_account_that_will_submit(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 0., cx);
+    let started = call(
+        &s,
+        "make-claude-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"claude","prompt":"Existing question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let settings = Settings {
+        // Persisted settings have the default account, while the loaded live
+        // conversation below uses its named Claude profile.
+        account: Default::default(),
+        revision: 2,
+        usage_limit: Some(Default::default()),
+        ..Default::default()
+    };
+    locked(&s.store).unwrap().save_agent_settings(target, &settings).unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    let runtime_profile = cx.update(|cx| {
+        crate::accounts::get(cx)
+            .unwrap()
+            .read(cx)
+            .profile("saved-account")
+    });
+    view.update(cx, |view, _| {
+        view.settings.account = runtime_profile;
+        view.settings.revision = 2;
+        view.settings.usage_limit = Some(Default::default());
+    });
+    cache_claude_usage(&s, "saved-account", 95., cx);
+    let input = json!({"project":s.project,"sessionId":target,"prompt":"Reply"});
+    let denied = call(&s, "account-used", "sessions.send", input.clone(), cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    cache_claude_usage(&s, "saved-account", 70., cx);
+    let retried = call(&s, "account-used", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(retried["accepted"], true);
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let submitted_view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    let submitted_account = submitted_view.read_with(cx, |view, _| view.settings.account.id.clone());
+    assert_eq!(submitted_account, "saved-account");
+}
+
+#[gpui::test]
+fn deferred_mono_send_waits_for_stop_check_and_same_request_can_retry(cx: &mut TestAppContext) {
+    let s = setup(cx);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
+    let started = call(
+        &s,
+        "deferred-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"claude","prompt":"Question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    let view = cx.update(|cx| {
+        owner.update(cx, |shell, cx| shell.mono_ensure_session(target, cx).unwrap())
+    });
+    view.update(cx, |view, _| view.mono_unload_history_for_test());
+    view.update(cx, |view, _| view.mono_busy_after_external_for_test());
+
+    sequence_usage_gate(&[70., 95.], cx);
+    let input = json!({
+        "project":s.project,
+        "sessionId":target,
+        "prompt":"Send after restore",
+        "notifyOnComplete":true
+    });
+    let pending = begin_call(&s, "deferred-retry", "sessions.send", input.clone(), cx);
+    assert!(pending.try_recv().is_err(), "reply waits for restored history");
+    cx.run_until_parked();
+    let denied = pending.try_recv().unwrap().unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+    s.manager.read_with(cx, |manager, _| {
+        assert!(
+            manager.roster.get(&s.id).unwrap().launches.iter().all(|launch| {
+                launch.session_id != target || !launch.notify_on_complete
+            }),
+            "a denied deferred send registered completion tracking"
+        );
+    });
+
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 30., cx);
+    let retried = call(&s, "deferred-retry", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(retried.contains("busy"), "same request ID was not cached: {retried}");
+    view.update(cx, |view, _| view.busy = false);
+}
+
+#[gpui::test]
+fn deferred_mono_send_settles_when_saved_follow_up_data_is_malformed(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let started = call(
+        &s,
+        "malformed-follow-up-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"codex","prompt":"Question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    owner.update(cx, |shell, _| shell.mono_evict_session_view(target));
+    locked(&s.store)
+        .unwrap()
+        .save_setting(&format!("follow-up:{target}"), "{")
+        .unwrap();
+
+    let input = json!({"project":s.project,"sessionId":target,"prompt":"Reply"});
+    let pending = begin_call(&s, "malformed-follow-up-retry", "sessions.send", input.clone(), cx);
+    assert!(pending.try_recv().is_err(), "first-load failure is asynchronous");
+    cx.run_until_parked();
+    let error = pending.try_recv().unwrap().unwrap_err();
+    assert!(error.contains("parsing"), "unexpected saved-data error: {error}");
+
+    let retried = call(&s, "malformed-follow-up-retry", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        retried.contains("parsing") && !retried.contains("still running"),
+        "same request stayed pending: {retried}"
+    );
+}
+
+fn init_test_git_repo(path: &str) {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Mono test"]);
+    git(&["config", "user.email", "mono-test@example.invalid"]);
+    std::fs::write(std::path::Path::new(path).join("seed.txt"), "seed\n").unwrap();
+    git(&["add", "seed.txt"]);
+    git(&["commit", "-qm", "seed"]);
+}
+
+#[gpui::test]
+fn late_mono_start_denial_removes_created_worktree_and_temp_branch(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    init_test_git_repo(&s.project);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
+    sequence_usage_gate(&[70., 95.], cx);
+    let input = json!({
+        "project":s.project,
+        "harness":"claude",
+        "prompt":"Review in a worktree",
+        "draft":true,
+        "workspaceMode":"worktree"
+    });
+    let pending = begin_call(&s, "late-worktree-denial", "sessions.start", input, cx);
+    cx.run_until_parked();
+    let denied = pending.try_recv().unwrap().unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    let worktrees = monocode_core::git::worktrees(std::path::Path::new(&s.project)).unwrap();
+    assert_eq!(worktrees.len(), 1, "late denial left a worktree behind: {worktrees:?}");
+    let branches = std::process::Command::new("git")
+        .args(["-C", &s.project, "branch", "--list", "mc/native-*"])
+        .output()
+        .unwrap();
+    assert!(branches.status.success());
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "late denial left a temporary branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+}
+
 #[gpui::test]
 fn settings_match_react_dialog_and_left_navigation_geometry(cx: &mut TestAppContext) {
     let s = setup(cx);

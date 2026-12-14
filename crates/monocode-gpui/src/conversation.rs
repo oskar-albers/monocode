@@ -188,6 +188,8 @@ pub(crate) struct Conversation {
     pub(crate) mono_turn: u64,
     pub(crate) submission_generation: u64,
     mono_ui: mono::ChatState,
+    #[cfg(test)]
+    mono_busy_after_external_for_test: bool,
     project_appearance: monocode_core::project_appearance::ProjectAppearance,
     classic_layout: bool,
     catalog: Vec<Model>,
@@ -599,6 +601,8 @@ impl Conversation {
             mono_turn: 0,
             submission_generation: 0,
             mono_ui: mono::ChatState::default(),
+            #[cfg(test)]
+            mono_busy_after_external_for_test: false,
             transcript,
             review,
             _review_events: review_events,
@@ -776,7 +780,8 @@ impl Conversation {
                             .update(cx, |view, cx| view.set_saved_draft(draft, cx));
                     }
                     Err(error) => {
-                        this.status = error;
+                        this.status = error.clone();
+                        this.mono_fail_external(error);
                         this.load_git(cx);
                         return;
                     }
@@ -829,7 +834,10 @@ impl Conversation {
                         this.run_history_actions(cx);
                         this.pump_follow_ups(cx);
                     }
-                    Err(e) => this.status = e,
+                    Err(e) => {
+                        this.status = e.clone();
+                        this.mono_fail_external(e);
+                    }
                 }
                 // Git can take tens of milliseconds; history shows first.
                 if let Some(git) = crate::git_cache::get(this.execution_cwd()) {
