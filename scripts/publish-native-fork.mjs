@@ -10,8 +10,8 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareNativeRelease } from "./native-release.mjs";
 import { packageNative, previewVersion } from "./package-native.mjs";
@@ -51,6 +51,7 @@ export function assertNewerVersion(version, currentVersion) {
 }
 
 export async function acquirePublishLock(path) {
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   let handle;
   try {
     handle = await open(path, "wx", 0o600);
@@ -70,6 +71,62 @@ export async function acquirePublishLock(path) {
     await handle.close();
     await rm(path, { force: true });
   };
+}
+
+export function publishLockPath(home = homedir()) {
+  return join(
+    home,
+    "Library",
+    "Caches",
+    "oskar-albers-monocode",
+    "native-publish.lock",
+  );
+}
+
+export function currentFeedAsset(release) {
+  const asset = release?.assets.find(({ name }) => name === "latest.json");
+  if (asset) return asset;
+  if (release?.assets.some(({ name }) => /^latest-backup-.+\.json$/.test(name)))
+    throw new Error(
+      "A signed feed backup exists but latest.json is missing; recover the signed feed backup before publishing",
+    );
+  return undefined;
+}
+
+async function promptSigningPassword() {
+  if (!process.stdin.isTTY || !process.stdout.isTTY)
+    throw new Error(
+      "Signing requires an interactive terminal for the key passphrase",
+    );
+  process.stderr.write("Key passphrase (leave empty if unencrypted): ");
+  const stdin = process.stdin;
+  stdin.setRawMode(true);
+  stdin.resume();
+  let value = "";
+  try {
+    return await new Promise((resolvePromise, reject) => {
+      const onData = (chunk) => {
+        for (const char of chunk.toString("utf8")) {
+          if (char === "\u0003") {
+            cleanup();
+            reject(new Error("Signing cancelled"));
+          } else if (char === "\r" || char === "\n") {
+            cleanup();
+            process.stderr.write("\n");
+            resolvePromise(value);
+          } else if (char === "\u007f" || char === "\b") {
+            value = value.slice(0, -1);
+          }
+          else value += char;
+        }
+      };
+      const cleanup = () => stdin.off("data", onData);
+      stdin.on("data", onData);
+    });
+  } finally {
+    stdin.setRawMode(false);
+    stdin.pause();
+  }
 }
 
 export async function replaceFeedAsset({
@@ -191,7 +248,7 @@ function releaseInfo(tag) {
 
 async function currentFeedVersion(directory, env) {
   const release = releaseInfo(feedTag);
-  const asset = release?.assets.find(({ name }) => name === "latest.json");
+  const asset = currentFeedAsset(release);
   if (!asset) return null;
   const response = await fetch(asset.browser_download_url);
   if (!response.ok)
@@ -309,21 +366,21 @@ async function publish(env, replaceAssets) {
   previewVersion(version);
   if (process.platform !== "darwin" || process.arch !== "arm64")
     throw new Error("Fork native releases require an Apple silicon Mac");
-  if (!env.TAURI_SIGNING_PRIVATE_KEY || !env.TAURI_UPDATER_PUBKEY)
+  if (!env.MONOCODE_NATIVE_SIGNING_KEY_FILE || !env.TAURI_UPDATER_PUBKEY)
     throw new Error(
-      "Set TAURI_SIGNING_PRIVATE_KEY and TAURI_UPDATER_PUBKEY in the local environment",
+      "Set MONOCODE_NATIVE_SIGNING_KEY_FILE and TAURI_UPDATER_PUBKEY in the local environment",
     );
 
-  const signingEnv = Object.fromEntries(
-    signingVariables
-      .filter((name) => env[name] !== undefined)
-      .map((name) => [name, env[name]]),
+  const privateKey = await readFile(
+    env.MONOCODE_NATIVE_SIGNING_KEY_FILE,
+    "utf8",
   );
+  const signingEnv = {
+    TAURI_SIGNING_PRIVATE_KEY: privateKey.trimEnd(),
+    TAURI_SIGNING_PRIVATE_KEY_PASSWORD: await promptSigningPassword(),
+  };
   const cleanEnv = withoutSigningSecrets(env);
-  for (const name of signingVariables) delete process.env[name];
-  const releaseLock = await acquirePublishLock(
-    join(tmpdir(), "monocode-native-fork-publish.lock"),
-  );
+  const releaseLock = await acquirePublishLock(publishLockPath());
   let staging;
   const buildKeys = [
     "MONOCODE_NATIVE_VERSION",

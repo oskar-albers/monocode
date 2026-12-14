@@ -30,13 +30,16 @@ git fetch oskar-albers main
 git switch main
 git pull --ff-only oskar-albers main
 export MONOCODE_NATIVE_VERSION=0.16.0-preview.1
-export TAURI_SIGNING_PRIVATE_KEY="$(cat ~/.monocode-fork.key)"
+export MONOCODE_NATIVE_SIGNING_KEY_FILE="$HOME/.monocode-fork.key"
 export TAURI_UPDATER_PUBKEY="$(cat ~/.monocode-fork.key.pub)"
-read -s "TAURI_SIGNING_PRIVATE_KEY_PASSWORD?Key passphrase: "
-export TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 npm run native:publish
-unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_UPDATER_PUBKEY
+unset MONOCODE_NATIVE_SIGNING_KEY_FILE TAURI_UPDATER_PUBKEY
 ```
+
+The publisher reads the private key from the path and prompts for its
+passphrase in the terminal (press Enter for an unencrypted key). Do not export
+the private key or passphrase in the environment: npm can log child
+environments when `NODE_DEBUG=child_process` is enabled.
 
 The script rejects a version equal to or older than the currently signed feed.
 It uploads all versioned release assets first. The signed feed is staged under

@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import {
   acquirePublishLock,
+  currentFeedAsset,
   publishNativeAssets,
+  publishLockPath,
   replaceFeedAsset,
 } from "./publish-native-fork.mjs";
+
+const root = new URL("../", import.meta.url).pathname;
 
 test("uploads all release assets before replacing the mutable feed", async () => {
   const calls = [];
@@ -143,6 +147,53 @@ test("local publish lock refuses overlapping publishers", async (t) => {
   await releaseAgain();
 });
 
+test("publish lock path is stable across TMPDIR values and scoped to the fork", async (t) => {
+  const home = await mkdtemp(join(tmpdir(), "native-publish-home-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const originalTmpdir = process.env.TMPDIR;
+  try {
+    process.env.TMPDIR = "/tmp/native-publish-a";
+    const first = publishLockPath(home);
+    process.env.TMPDIR = "/tmp/native-publish-b";
+    assert.equal(publishLockPath(home), first);
+    assert.equal(
+      first,
+      join(
+        home,
+        "Library",
+        "Caches",
+        "oskar-albers-monocode",
+        "native-publish.lock",
+      ),
+    );
+  } finally {
+    if (originalTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = originalTmpdir;
+  }
+});
+
+test("a backup feed without latest.json blocks first-release fallback", () => {
+  assert.throws(
+    () =>
+      currentFeedAsset({
+        assets: [
+          { id: 17, name: "latest-backup-0.16.0-preview.3-abc.json" },
+        ],
+      }),
+    /recover the signed feed backup/,
+  );
+  assert.equal(currentFeedAsset({ assets: [] }), undefined);
+  assert.equal(
+    currentFeedAsset({
+      assets: [
+        { id: 17, name: "latest-backup-0.16.0-preview.3-abc.json" },
+        { id: 18, name: "latest.json" },
+      ],
+    }).id,
+    18,
+  );
+});
+
 test("NODE_DEBUG child_process never logs update signing secrets", () => {
   const moduleUrl = new URL("./publish-native-fork.mjs", import.meta.url).href;
   const script = `
@@ -164,6 +215,28 @@ test("NODE_DEBUG child_process never logs update signing secrets", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /child-ok/);
   assert.doesNotMatch(result.stderr, /PRIVATE_(?:KEY|PASSWORD)_SENTINEL/);
+});
+
+test("npm publisher receives a key-file path but never the key under NODE_DEBUG", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "native-publish-key-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const keyFile = join(directory, "fork.key");
+  await writeFile(keyFile, "PRIVATE_KEY_FILE_SENTINEL");
+  const result = spawnSync("npm", ["run", "native:publish"], {
+    cwd: root,
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      NODE_DEBUG: "child_process",
+      MONOCODE_NATIVE_VERSION: "0.16.0-preview.999",
+      MONOCODE_NATIVE_SIGNING_KEY_FILE: keyFile,
+      TAURI_UPDATER_PUBKEY: "public-key-fixture",
+    },
+  });
+  const output = `${result.stdout}\n${result.stderr}`;
+  assert.notEqual(result.status, 0);
+  assert.match(output, /interactive terminal/);
+  assert.doesNotMatch(output, /PRIVATE_KEY_FILE_SENTINEL/);
 });
 
 test("does not publish an equal or older version", async () => {
