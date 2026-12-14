@@ -90,6 +90,12 @@ fn cache_claude_usage(window: WindowHandle<Shell>, used_percent: f64, cx: &mut T
         );
     });
 }
+fn sequence_usage_gate(used_percent: &[f64], cx: &mut TestAppContext) {
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        center.set_usage_gate_test_percentages(used_percent.iter().copied());
+    });
+}
 fn launch(
     window: WindowHandle<Shell>,
     caller: i64,
@@ -110,14 +116,15 @@ fn late_claude_start_denial_rolls_back_reservation_for_same_id_retry(
     cx: &mut TestAppContext,
 ) {
     let (window, _, caller) = setup(cx);
-    cache_claude_usage(window, 0., cx);
+    // Preflight sees 30% remaining; only the final check sees stop mode.
+    cache_claude_usage(window, 70., cx);
+    sequence_usage_gate(&[70., 95.], cx);
     let input = json!({
         "prompt":"Review this project",
         "harness":"claude",
         "draft":true
     });
     let pending = begin_call(window, caller, "late-denial", "sessions.start", input.clone(), cx);
-    cache_claude_usage(window, 95., cx);
     cx.run_until_parked();
     let denied = pending.try_recv().unwrap().unwrap_err();
     assert!(denied.contains("5% remaining"), "{denied}");

@@ -192,6 +192,8 @@ pub(crate) struct Accounts {
     pub mask_emails: bool,
     pub show_remaining: bool,
     revealed: std::collections::HashSet<(Kind, String)>,
+    #[cfg(test)]
+    usage_gate_test_percentages: std::sync::Mutex<std::collections::VecDeque<f64>>,
     dialog_focus: gpui::FocusHandle,
     dialog_presented: bool,
     previous_focus: Option<gpui::FocusHandle>,
@@ -237,6 +239,8 @@ impl Accounts {
             mask_emails: true,
             show_remaining: false,
             revealed: Default::default(),
+            #[cfg(test)]
+            usage_gate_test_percentages: std::sync::Mutex::new(Default::default()),
             dialog_focus: cx.focus_handle(),
             dialog_presented: false,
             previous_focus: None,
@@ -336,8 +340,23 @@ impl Accounts {
         now: i64,
     ) -> Option<String> {
         let key = Key::new(kind, self.profile(account_id), None);
-        let snapshot = self.usage.get(&key)?.fresh_snapshot(now)?;
-        monocode_core::app_access::claude_usage_block(kind, action, Some(snapshot), now)
+        #[allow(unused_mut)]
+        let mut snapshot = self.usage.get(&key)?.fresh_snapshot(now)?.clone();
+        #[cfg(test)]
+        if let Some(used_percent) = self
+            .usage_gate_test_percentages
+            .lock()
+            .unwrap()
+            .pop_front()
+            && let Some(window) = snapshot.windows.iter_mut().find(|w| w.minutes == 300)
+        {
+            window.used_percent = used_percent;
+        }
+        monocode_core::app_access::claude_usage_block(kind, action, Some(&snapshot), now)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_usage_gate_test_percentages(&self, values: impl IntoIterator<Item = f64>) {
+        *self.usage_gate_test_percentages.lock().unwrap() = values.into_iter().collect();
     }
     /// React's `accountStatus`: a tone, a word, and an optional detail.
     pub(crate) fn status(&self, kind: Kind, id: &str) -> Status {

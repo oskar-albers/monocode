@@ -13,6 +13,8 @@ enum Effect {
         String,
         bool,
         Option<(i64, crate::pane_layout::Edge)>,
+        String,
+        Option<String>,
     ),
     Groups(String, Groups),
 }
@@ -100,10 +102,11 @@ impl Monos {
         cx: &mut Context<Self>,
     ) {
         let store = self.store.clone();
+        let rollback_store = store.clone();
         let work = cx.background_executor().spawn(async move { work(store) });
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let Ok((result, start_denial)) = this.update_in(cx, |this, window, cx| {
                 let mut start_denial = None;
                 let result = result.map(|(value, effect)| {
                     match effect {
@@ -117,7 +120,15 @@ impl Monos {
                                 owner.mono_apply_groups(project, groups, cx)
                             });
                         }
-                        Effect::Start(summary, settings, _prompt, draft, placement) => {
+                        Effect::Start(
+                            summary,
+                            settings,
+                            _prompt,
+                            draft,
+                            placement,
+                            project,
+                            checkout,
+                        ) => {
                             let id = summary.id;
                             let denial = this.app_caller(&call).and_then(|current| {
                                 current.project(Some(&summary.cwd))?;
@@ -137,8 +148,7 @@ impl Monos {
                             if let Some(error) = denial {
                                 // The grant/quota may have changed while model lookup
                                 // and checkout ran. Do not install the new session.
-                                let _ = locked(&this.store).and_then(|mut store| store.delete(id));
-                                start_denial = Some(error);
+                                start_denial = Some((error, id, project, checkout));
                                 return value;
                             }
                             let caller = call.session;
@@ -186,12 +196,41 @@ impl Monos {
                     this.changed(cx);
                     value
                 });
-                if let Some(error) = start_denial {
+                (result, start_denial)
+            }) else {
+                return;
+            };
+            if let Some((error, id, project, checkout)) = start_denial {
+                let store = rollback_store;
+                let cleanup = cx.background_executor().spawn(async move {
+                    let session = locked(&store).and_then(|mut store| store.delete(id));
+                    let worktree = checkout
+                        .as_deref()
+                        .map(|path| {
+                            monocode_core::git::remove_created_worktree(
+                                Path::new(&project),
+                                Path::new(path),
+                            )
+                        })
+                        .transpose();
+                    match (session, worktree) {
+                        (Ok(()), Ok(_)) => Ok(()),
+                        (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
+                        (Err(session), Err(worktree)) => Err(format!(
+                            "{session}; worktree rollback failed: {worktree}"
+                        )),
+                    }
+                });
+                let error = match cleanup.await {
+                    Ok(()) => error,
+                    Err(cleanup) => format!("{error}; launch rollback failed: {cleanup}"),
+                };
+                let _ = this.update_in(cx, |this, _, _| {
                     this.finish_uncached(call, Err(error));
-                    return;
-                }
-                this.finish_call(call, result, cx);
-            });
+                });
+            } else {
+                let _ = this.update_in(cx, |this, _, cx| this.finish_call(call, result, cx));
+            }
         })
         .detach();
     }
@@ -450,6 +489,9 @@ impl Monos {
                         settings.revision = 0;
                         let mut summary = locked(&store)?.create(&provider, &project)?;
                         app::launch_checkout(&input, &project, summary.id, &mut settings)?;
+                        let checkout = (input["workspaceMode"] == "worktree")
+                            .then(|| settings.worktree_cwd.clone())
+                            .flatten();
                         summary.title = app::optional_text(&input, "title", 160)?
                             .unwrap_or_else(|| prompt.chars().take(160).collect());
                         // Worktree creation can run git; do not hold the
@@ -461,7 +503,15 @@ impl Monos {
                         summary.has_messages = true;
                         Ok((
                             json!({"sessionId":summary.id,"accepted":true,"project":project}),
-                            Effect::Start(summary, Box::new(settings), prompt, draft, placement),
+                            Effect::Start(
+                                summary,
+                                Box::new(settings),
+                                prompt,
+                                draft,
+                                placement,
+                                project,
+                                checkout,
+                            ),
                         ))
                     },
                     cx,

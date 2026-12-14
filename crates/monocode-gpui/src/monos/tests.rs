@@ -677,6 +677,13 @@ fn cache_claude_usage(s: &Setup, account: &str, used_percent: f64, cx: &mut Test
     });
 }
 
+fn sequence_usage_gate(used_percent: &[f64], cx: &mut TestAppContext) {
+    let center = cx.update(|cx| crate::accounts::get(cx).unwrap());
+    center.update(cx, |center, _| {
+        center.set_usage_gate_test_percentages(used_percent.iter().copied());
+    });
+}
+
 fn call(
     s: &Setup,
     request: &str,
@@ -836,6 +843,102 @@ fn deferred_mono_send_waits_for_stop_check_and_same_request_can_retry(cx: &mut T
         .unwrap_err();
     assert!(retried.contains("busy"), "same request ID was not cached: {retried}");
     view.update(cx, |view, _| view.busy = false);
+}
+
+#[gpui::test]
+fn deferred_mono_send_settles_when_saved_follow_up_data_is_malformed(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    let started = call(
+        &s,
+        "malformed-follow-up-target",
+        "sessions.start",
+        json!({"project":s.project,"harness":"codex","prompt":"Question","draft":true}),
+        cx,
+    )
+    .try_recv()
+    .unwrap()
+    .unwrap();
+    let target = started["sessionId"].as_i64().unwrap();
+    let owner = cx.update(|cx| s.manager.read(cx).owner.upgrade().unwrap());
+    owner.update(cx, |shell, _| shell.mono_evict_session_view(target));
+    locked(&s.store)
+        .unwrap()
+        .save_setting(&format!("follow-up:{target}"), "{")
+        .unwrap();
+
+    let input = json!({"project":s.project,"sessionId":target,"prompt":"Reply"});
+    let pending = begin_call(&s, "malformed-follow-up-retry", "sessions.send", input.clone(), cx);
+    assert!(pending.try_recv().is_err(), "first-load failure is asynchronous");
+    cx.run_until_parked();
+    let error = pending.try_recv().unwrap().unwrap_err();
+    assert!(error.contains("parsing"), "unexpected saved-data error: {error}");
+
+    let retried = call(&s, "malformed-follow-up-retry", "sessions.send", input, cx)
+        .try_recv()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        retried.contains("parsing") && !retried.contains("still running"),
+        "same request stayed pending: {retried}"
+    );
+}
+
+fn init_test_git_repo(path: &str) {
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Mono test"]);
+    git(&["config", "user.email", "mono-test@example.invalid"]);
+    std::fs::write(std::path::Path::new(path).join("seed.txt"), "seed\n").unwrap();
+    git(&["add", "seed.txt"]);
+    git(&["commit", "-qm", "seed"]);
+}
+
+#[gpui::test]
+fn late_mono_start_denial_removes_created_worktree_and_temp_branch(
+    cx: &mut TestAppContext,
+) {
+    let s = setup(cx);
+    init_test_git_repo(&s.project);
+    cache_claude_usage(&s, monocode_core::accounts::DEFAULT, 70., cx);
+    sequence_usage_gate(&[70., 95.], cx);
+    let input = json!({
+        "project":s.project,
+        "harness":"claude",
+        "prompt":"Review in a worktree",
+        "draft":true,
+        "workspaceMode":"worktree"
+    });
+    let pending = begin_call(&s, "late-worktree-denial", "sessions.start", input, cx);
+    cx.run_until_parked();
+    let denied = pending.try_recv().unwrap().unwrap_err();
+    assert!(denied.contains("5% remaining"), "{denied}");
+
+    let worktrees = monocode_core::git::worktrees(std::path::Path::new(&s.project)).unwrap();
+    assert_eq!(worktrees.len(), 1, "late denial left a worktree behind: {worktrees:?}");
+    let branches = std::process::Command::new("git")
+        .args(["-C", &s.project, "branch", "--list", "mc/native-*"])
+        .output()
+        .unwrap();
+    assert!(branches.status.success());
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "late denial left a temporary branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
 }
 
 #[gpui::test]

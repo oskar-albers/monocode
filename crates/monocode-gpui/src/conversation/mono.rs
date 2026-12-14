@@ -140,6 +140,11 @@ impl Conversation {
     pub(crate) fn mono_external_pending(&self) -> bool {
         self.mono_ui.external.is_some()
     }
+    pub(crate) fn mono_fail_external(&mut self, error: String) {
+        if let Some((_, _, _, _, reply)) = self.mono_ui.external.take() {
+            let _ = reply.try_send(Err(error));
+        }
+    }
     #[cfg(test)]
     pub(crate) fn mono_unload_history_for_test(&mut self) {
         self.loaded = true;

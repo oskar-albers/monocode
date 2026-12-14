@@ -776,7 +776,8 @@ impl Conversation {
                             .update(cx, |view, cx| view.set_saved_draft(draft, cx));
                     }
                     Err(error) => {
-                        this.status = error;
+                        this.status = error.clone();
+                        this.mono_fail_external(error);
                         this.load_git(cx);
                         return;
                     }
@@ -829,7 +830,10 @@ impl Conversation {
                         this.run_history_actions(cx);
                         this.pump_follow_ups(cx);
                     }
-                    Err(e) => this.status = e,
+                    Err(e) => {
+                        this.status = e.clone();
+                        this.mono_fail_external(e);
+                    }
                 }
                 // Git can take tens of milliseconds; history shows first.
                 if let Some(git) = crate::git_cache::get(this.execution_cwd()) {

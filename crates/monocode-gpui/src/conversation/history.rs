@@ -158,9 +158,7 @@ impl Conversation {
                     }
                     Err(error) => {
                         this.status = error.clone();
-                        if let Some((_, _, _, _, reply)) = this.mono_ui.external.take() {
-                            let _ = reply.try_send(Err(error));
-                        }
+                        this.mono_fail_external(error);
                     }
                 }
                 cx.emit(SessionChanged);
