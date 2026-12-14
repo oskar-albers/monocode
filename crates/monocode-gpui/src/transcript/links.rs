@@ -203,7 +203,7 @@ impl TranscriptView {
                         .bg(rgb(0x252525))
                         .text_size(px(12.))
                         .text_color(rgb(0xfca5a5))
-                        .child(error.clone())
+                        .child(div().flex_1().min_w_0().child(error.clone()))
                         .child(
                             div()
                                 .id("dismiss-link-error")
